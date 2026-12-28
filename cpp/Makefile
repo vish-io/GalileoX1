@@ -10,6 +10,7 @@ PLATFORM := $(shell uname -s)
 
 ifeq ($(PLATFORM),Windows_NT)
   PLATFORM_SRC := src/windows_os.cpp
+  LDLIBS += -lwinhttp
 else ifeq ($(PLATFORM),Darwin)
   PLATFORM_SRC := src/macos_os.cpp
 else

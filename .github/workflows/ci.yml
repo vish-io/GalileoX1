@@ -47,6 +47,14 @@ jobs:
       - name: Build and test (C++, MSVC via CMake)
         if: matrix.os == 'windows-latest'
         run: cmake -S cpp -B cpp/build -G "Visual Studio 17 2022" && cmake --build cpp/build --config Release && ./cpp/build/Release/galileo-tests.exe
+      - name: Upload Windows executables
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GalileoX1-windows-x64
+          path: |
+            cpp/build/Release/galileo-setup.exe
+            cpp/build/Release/galileo-demo.exe
       - name: Demo smoke test (C++)
         if: matrix.os == 'ubuntu-latest'
         run: make -C cpp demo CXX=g++

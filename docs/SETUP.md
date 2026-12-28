@@ -93,7 +93,7 @@ The key preview only ever shows the last 4 characters.
 | `checksum mismatch … deleted` | Corrupted/interrupted download — just run `download-model` again (it resumes, then re-verifies) |
 | `installed (custom download)` in status | You installed from `--url`; expected — status only calls it “checksum OK” for the pinned default artifact |
 | Live check says HTTP 401 | Key was copied incompletely or revoked — regenerate at console.groq.com/keys and `add-key` again |
-| "this build has no HTTP client (libcurl)" | Your build lacks the HTTP downloader; either rebuild with libcurl (`-DGALILEO_HAVE_CURL`) or download the model file manually from the printed URL into the `to:` path shown |
+| "this build has no HTTP client (libcurl)" | Only possible on non-Windows builds without libcurl — the Windows build uses the built-in WinHTTP transport instead (no extra DLLs). Rebuild with `-DGALILEO_HAVE_CURL` or place the file manually at the shown `to:` path |
 | Model present but transcription says "compiled without ONNX Runtime" | Expected until milestone M4 lands the ONNX runtime build flag; the download itself is complete and verified |
 | Key works in shell but app says missing | The env var must be set where the app runs; or use `add-key` to store it |
 

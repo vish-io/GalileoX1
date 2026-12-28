@@ -28,6 +28,23 @@ int xferCb(void* userdata, curl_off_t dltotal, curl_off_t dlnow,
 }  // namespace
 #endif
 
+// Windows fallback transport: WinHTTP (built into Windows) used when the
+// build has no libcurl, so galileo-setup.exe can download the model and
+// resume .part files exactly like the curl path.
+#if defined(_WIN32) && !defined(GALILEO_HAVE_CURL)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winhttp.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "winhttp.lib")
+#endif
+#endif
+
 namespace galileo {
 
 const std::string& ModelManager::defaultFileName() {
@@ -75,6 +92,250 @@ std::string toLowerStr(std::string s) {
     return s;
 }
 }  // namespace
+
+
+#if defined(_WIN32) && !defined(GALILEO_HAVE_CURL)
+namespace {
+std::wstring widenUtf8(const std::string& s) {
+    if (s.empty()) return {};
+    int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (n <= 0) {
+        cp = CP_ACP;
+        n = ::MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), nullptr, 0);
+    }
+    if (n <= 0) return {};
+    std::wstring w((size_t)n, L'\0');
+    ::MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+std::string narrowUtf8(const wchar_t* w) {
+    if (!w || !*w) return {};
+    const int len = (int)::lstrlenW(w);
+    int n = ::WideCharToMultiByte(CP_UTF8, 0, w, len, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s((size_t)n, '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, w, len, &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+struct ParsedHttpUrl {
+    bool secure = false;
+    std::string host;
+    int port = 0;
+    std::string path = "/";  // includes ?query when present
+};
+
+// Minimal scheme://host[:port]/path parser — avoids WinHttpCrackUrl and
+// URL_COMPONENTS, which some WinHTTP headers (e.g. Wine's) don't provide.
+bool parseHttpUrl(const std::string& url, ParsedHttpUrl& out) {
+    const size_t sp = url.find("://");
+    if (sp == std::string::npos) return false;
+    std::string scheme = url.substr(0, sp);
+    for (auto& c : scheme) c = (char)std::tolower((unsigned char)c);
+    if (scheme != "http" && scheme != "https") return false;
+    out.secure = scheme == "https";
+    out.port = out.secure ? 443 : 80;
+    const std::string rest = url.substr(sp + 3);
+    const size_t slash = rest.find('/');
+    std::string authority =
+        slash == std::string::npos ? rest : rest.substr(0, slash);
+    out.path = slash == std::string::npos ? "/" : rest.substr(slash);
+    const size_t at = authority.rfind('@');
+    if (at != std::string::npos) authority = authority.substr(at + 1);
+    auto parsePort = [](const std::string& digits, int fallback) {
+        int p = 0;
+        for (char c : digits)
+            if (c >= '0' && c <= '9') p = p * 10 + (c - '0');
+        return p > 0 ? p : fallback;
+    };
+    if (!authority.empty() && authority[0] == '[') {  // IPv6 literal
+        const size_t rb = authority.find(']');
+        if (rb == std::string::npos) return false;
+        out.host = authority.substr(0, rb + 1);
+        if (rb + 1 < authority.size() && authority[rb + 1] == ':')
+            out.port = parsePort(authority.substr(rb + 2), out.port);
+    } else {
+        const size_t colon = authority.rfind(':');
+        if (colon != std::string::npos) {
+            out.host = authority.substr(0, colon);
+            out.port = parsePort(authority.substr(colon + 1), out.port);
+        } else {
+            out.host = authority;
+        }
+    }
+    return !out.host.empty() && out.port > 0;
+}
+
+
+bool downloadViaWinHttp(const std::string& urlIn,
+                        const std::filesystem::path& partPath,
+                        uint64_t resumeOffset, long timeoutSec,
+                        const ModelManager::ProgressFn& progress,
+                        std::string& error) {
+    HINTERNET session = ::WinHttpOpen(L"GalileoX1-Setup/1.0",
+                                      WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                      WINHTTP_NO_PROXY_NAME,
+                                      WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        error = "WinHttpOpen failed (error " +
+                std::to_string(::GetLastError()) + ")";
+        return false;
+    }
+#ifdef WINHTTP_REDIRECT_POLICY_NEVER
+    // Redirects handled manually (Hugging Face 302s to its CDN).
+    const DWORD neverPolicy = WINHTTP_REDIRECT_POLICY_NEVER;
+    ::WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY,
+                       (LPVOID)&neverPolicy, sizeof(neverPolicy));
+#elif defined(WINHTTP_OPTION_REDIRECT_POLICY_NEVER)
+    const DWORD neverPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    ::WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY,
+                       (LPVOID)&neverPolicy, sizeof(neverPolicy));
+#endif
+    const int tmo = timeoutSec > 0 ? (int)(timeoutSec * 1000) : 30000;
+    ::WinHttpSetTimeouts(session, tmo, tmo, tmo, tmo);
+
+    ParsedHttpUrl cur;
+    if (!parseHttpUrl(urlIn, cur)) {
+        error = "cannot parse download URL: " + urlIn;
+        ::WinHttpCloseHandle(session);
+        return false;
+    }
+    bool ok = false;
+    for (int hop = 0; hop <= 10 && !ok; ++hop) {
+        error.clear();
+        HINTERNET conn = ::WinHttpConnect(session, widenUtf8(cur.host).c_str(),
+                                          (INTERNET_PORT)cur.port, 0);
+        if (!conn) {
+            error = "cannot connect to model server (WinHTTP error " +
+                    std::to_string(::GetLastError()) + ")";
+            break;
+        }
+        HINTERNET req = ::WinHttpOpenRequest(
+            conn, L"GET", widenUtf8(cur.path).c_str(), nullptr,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+            cur.secure ? WINHTTP_FLAG_SECURE : 0);
+        if (!req) {
+            ::WinHttpCloseHandle(conn);
+            error = "cannot open download request (WinHTTP error " +
+                    std::to_string(::GetLastError()) + ")";
+            break;
+        }
+        if (resumeOffset > 0) {
+            std::wstring range = L"Range: bytes=" +
+                                 std::to_wstring(resumeOffset) + L"-\r\n";
+            ::WinHttpAddRequestHeaders(req, range.c_str(), (DWORD)-1,
+                                       WINHTTP_ADDREQ_FLAG_ADD);
+        }
+        if (!::WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !::WinHttpReceiveResponse(req, nullptr)) {
+            error = "download request failed (WinHTTP error " +
+                    std::to_string(::GetLastError()) + ")";
+            ::WinHttpCloseHandle(req);
+            ::WinHttpCloseHandle(conn);
+            break;
+        }
+        DWORD status = 0, sz = sizeof(status);
+        ::WinHttpQueryHeaders(req,
+                              WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, 0);
+        if (status >= 300 && status < 400) {
+            wchar_t locBuf[4096]{};
+            DWORD locLen = sizeof(locBuf);
+            const bool hasLoc = ::WinHttpQueryHeaders(
+                req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                locBuf, &locLen, 0) != 0;
+            ::WinHttpCloseHandle(req);
+            ::WinHttpCloseHandle(conn);
+            if (!hasLoc) {
+                error = "model server redirected without a Location header";
+                break;
+            }
+            const std::string loc = narrowUtf8(locBuf);
+            ParsedHttpUrl next;
+            if (parseHttpUrl(loc, next)) {
+                cur = next;
+            } else if (loc.rfind("//", 0) == 0 &&
+                       parseHttpUrl(std::string(cur.secure ? "https:" : "http:") +
+                                        loc,
+                                    next)) {
+                cur = next;
+            } else if (!loc.empty() && loc[0] == '/') {
+                cur.path = loc;  // same host, new path
+            } else {
+                error = "unsupported redirect from model server";
+                break;
+            }
+            continue;
+        }
+        if (status != 200 && status != 206) {
+            error = "HTTP " + std::to_string(status) + " from model server";
+            ::WinHttpCloseHandle(req);
+            ::WinHttpCloseHandle(conn);
+            break;
+        }
+        const bool append = (status == 206 && resumeOffset > 0);
+        ULONGLONG contentLen = 0;
+        DWORD clLen = sizeof(contentLen);
+        ::WinHttpQueryHeaders(req,
+                              WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                              WINHTTP_HEADER_NAME_BY_INDEX, &contentLen, &clLen, 0);
+        const uint64_t total =
+            append ? resumeOffset + (uint64_t)contentLen : (uint64_t)contentLen;
+
+        HANDLE file = ::CreateFileW(partPath.wstring().c_str(), GENERIC_WRITE,
+                                    0, nullptr,
+                                    append ? OPEN_ALWAYS : CREATE_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            error = "cannot write " + partPath.string();
+            ::WinHttpCloseHandle(req);
+            ::WinHttpCloseHandle(conn);
+            break;
+        }
+        if (append) {
+            LARGE_INTEGER li{};
+            li.QuadPart = (LONGLONG)resumeOffset;
+            ::SetFilePointerEx(file, li, nullptr, FILE_BEGIN);
+        }
+        uint64_t downloaded = append ? resumeOffset : 0;
+        bool writeOk = true;
+        char buf[256 * 1024];
+        for (;;) {
+            DWORD avail = 0;
+            if (!::WinHttpQueryDataAvailable(req, &avail)) { writeOk = false; break; }
+            if (avail == 0) break;
+            DWORD toRead = avail < sizeof(buf) ? avail : (DWORD)sizeof(buf);
+            DWORD read = 0;
+            if (!::WinHttpReadData(req, buf, toRead, &read)) { writeOk = false; break; }
+            if (read == 0) break;
+            DWORD written = 0;
+            if (!::WriteFile(file, buf, read, &written, nullptr) ||
+                written != read) { writeOk = false; break; }
+            downloaded += read;
+            if (progress)
+                progress(total ? (double)downloaded / (double)total : -1.0,
+                         downloaded, total);
+        }
+        ::CloseHandle(file);
+        ::WinHttpCloseHandle(req);
+        ::WinHttpCloseHandle(conn);
+        if (!writeOk) {
+            error = "download interrupted (WinHTTP error " +
+                    std::to_string(::GetLastError()) +
+                    ") — run download-model again to resume";
+            break;
+        }
+        ok = true;
+    }
+    if (!ok && error.empty()) error = "download failed (too many redirects)";
+    ::WinHttpCloseHandle(session);
+    return ok;
+}
+}  // namespace
+#endif
 
 ModelManager::DownloadResult ModelManager::download(const DownloadOptions& opts,
                                                     ProgressFn progress) {
@@ -185,6 +446,13 @@ ModelManager::DownloadResult ModelManager::download(const DownloadOptions& opts,
                     transferred = true;
             }
             std::fclose(f);
+        }
+#elif defined(_WIN32)
+        {
+            std::string err;
+            transferred = downloadViaWinHttp(url, partPath, resumeOffset,
+                                              opts.timeoutSec, progress, err);
+            if (!transferred) transferError = err;
         }
 #else
         transferError =
