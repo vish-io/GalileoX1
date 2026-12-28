@@ -25,7 +25,7 @@ endif()
 
 add_library(galileo
   src/json.cpp src/compressor.cpp src/rule_engine.cpp src/brain_stub.cpp
-  src/groq_brain.cpp src/audio.cpp src/orchestrator.cpp ${PLATFORM_SRC})
+  src/groq_brain.cpp src/audio.cpp src/learned_rules.cpp src/orchestrator.cpp ${PLATFORM_SRC})
 target_include_directories(galileo PUBLIC include)
 if(CURL_FOUND)
   target_link_libraries(galileo PUBLIC CURL::libcurl)

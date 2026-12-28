@@ -36,6 +36,27 @@ long headerInt(const std::string& headers, const char* name) {
     }
     return any ? v : -1;
 }
+std::string historyDigest(const galileo::Action& a) {
+    using galileo::ActionType;
+    switch (a.type) {
+        case ActionType::Click: return "click#" + std::to_string(a.id);
+        case ActionType::Type:
+            return "type#" + std::to_string(a.id) + ":\"" + a.text.substr(0, 30) + "\"";
+        case ActionType::Scroll:
+            return std::string("scroll:") + (a.dir == galileo::ScrollDir::Up ? "up" : "down") +
+                   ":" + std::to_string(a.amount);
+        case ActionType::Shortcut: {
+            std::string out = "shortcut:";
+            for (size_t i = 0; i < a.keys.size(); i++) { if (i) out += "+"; out += a.keys[i]; }
+            return out;
+        }
+        case ActionType::OpenUrl: return "open_url:" + a.url;
+        case ActionType::Shell: return "shell:" + a.cmd;
+        case ActionType::Delegate: return "delegate";
+        case ActionType::Done: return "done:\"" + a.reply.substr(0, 40) + "\"";
+    }
+    return "?";
+}
 }  // namespace
 #endif
 
@@ -57,7 +78,7 @@ GroqBrain::~GroqBrain() {
 #endif
 }
 
-Action GroqBrain::nextAction(const BrainRequest& req) {
+std::vector<Action> GroqBrain::nextActions(const BrainRequest& req) {
     ++calls_;
 #ifndef GALILEO_HAVE_CURL
     (void)req;
@@ -75,7 +96,7 @@ Action GroqBrain::nextAction(const BrainRequest& req) {
     hist << "[";
     for (size_t i = 0; i < req.history.size(); i++) {
         if (i) hist << ",";
-        hist << actionToJson(req.history[i]);
+        hist << historyDigest(req.history[i]);  // compact: actions, not payloads
     }
     hist << "]";
 
@@ -150,7 +171,7 @@ Action GroqBrain::nextAction(const BrainRequest& req) {
     const JsonValue* content = msg ? msg->find("content") : nullptr;
     if (!content || content->type != JsonValue::Type::Str)
         throw std::runtime_error("groq reply missing message.content");
-    return parseAction(content->str);
+    return parseActions(content->str);  // single action or {"tool":"batch",...}
 #endif
 }
 
@@ -171,6 +192,13 @@ std::unique_ptr<LadderBrain> makeGroqLadder(const std::string& apiKey,
         ladder->addPlanner(
             std::make_unique<GroqBrain>(apiKey, cfg, baseUrl, m));
     return ladder;
+}
+
+
+Action GroqBrain::nextAction(const BrainRequest& req) {
+    std::vector<Action> v = nextActions(req);
+    if (v.empty()) throw std::runtime_error("groq reply contained no actions");
+    return v[0];
 }
 
 }  // namespace galileo

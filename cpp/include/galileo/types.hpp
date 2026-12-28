@@ -111,7 +111,7 @@ struct Config {
     std::vector<std::string> plannerModelChain = {"llama-3.3-70b-versatile",
                                                   "openai/gpt-oss-120b"};
     uint64_t vadSilenceMs = 120;       // Silero min_silence_duration_ms (not 500)
-    int maxTokensFast = 80;
+    int maxTokensFast = 48;  // simple actions need ~15 tokens; planner gets more
     int maxTokensPlanner = 512;
     int maxSteps = 8;                  // planner loop cap
     int maxRepairs = 1;                // malformed-JSON repair attempts
@@ -130,6 +130,23 @@ struct Config {
     long requestsPerDay = 0;           // 0 = unlimited (set to your plan's RPD)
     uint64_t maxRateLimitWaitMs = 3000;  // abort instead of waiting longer
     bool useDecisionCache = true;      // exact (command, screen, history) memo
+    // Bucket shaping: run at a utilisation fraction of documented limits,
+    // smoothed over a short window so a full minute of quota cannot burst
+    // in one second (smoother pacing -> fewer provider 429s -> less waste).
+    double bucketUtilization = 0.9;
+    double bucketSmoothWindowSec = 60;
+    // Compression adaptation: try the tight budget first; escalate to the
+    // full budget (and full screens) permanently for the run on any
+    // execute/verify failure. Cheap path is safe because it is verified.
+    bool useAdaptiveCompression = true;
+    size_t adaptiveFirstBudget = 220;
+    bool useDeltaScreens = true;       // step>0: changed nodes + id index
+    // Learned rules: verified brain decisions compiled to local rules.
+    bool useLearnedRules = true;
+    std::string learnedRulesPath;      // empty = in-memory only
+    size_t maxLearnedRules = 512;
+    bool useDelegateMemo = true;       // skip fast tier when routing is known
+    bool useNegativeMemo = true;       // don't re-execute known-failed actions
 };
 
 // ---- small fast string helpers (hot path: no allocation where avoidable) ----

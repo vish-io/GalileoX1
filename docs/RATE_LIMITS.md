@@ -35,9 +35,14 @@ depending on model, plus daily request caps on some tiers. The enemy is
    the cache is accuracy-neutral; identical state+command repeats
    (PTT re-presses, retries) cost **0 calls**. Never caches `shell`,
    never skips confirmation or verify-after-act.
-4. **Learned rules** *(roadmap)* — a brain decision the user confirms and
-   verification passes can be compiled into a rule keyed by screen
-   fingerprint, with the same uniqueness discipline as hand-written rules.
+4. **Learned rules** *(implemented)* — a brain decision that executes
+   and verifies is compiled into a rule keyed by (normalised command,
+   app, target-element fingerprint). Replay requires a unique
+   fingerprint match in the current snapshot, re-resolves the fresh id,
+   and still passes confirmation + verify-after-act. Only task-first
+   actions are learned (whole-command semantics); mid-task actions are
+   not replayed standalone. Optional JSON persistence across restarts
+   (`learnedRulesPath`); FIFO cap `maxLearnedRules`.
 5. **On-device intent classifier** *(roadmap)* — a tiny ONNX embedding/
    keyword classifier as tier-0.5 between rules and cloud: handles
    phrasing variants ("hit the blue button") locally. Only *classifies*;
@@ -58,17 +63,22 @@ Per-call anatomy, naive vs this design:
 
 7. **Relevance-ranked compression** *(implemented)* — command keywords
    boost matching elements into the visible top-40; labels truncated
-   (40 chars), values truncated (30), disabled/offscreen/non-interactive
-   dropped, tail-shedding to fit the token budget.
+   (24 chars), values truncated (20), disabled/offscreen/non-interactive
+   dropped, tail-shedding to fit the token budget. Tight-first adaptive
+   mode starts at `adaptiveFirstBudget` (220) and escalates to the full
+   budget permanently for the run on any execute/verify failure — cheap
+   first, full context on demand, accuracy held by verification.
 8. **Harder compression under pressure** *(implemented)* — when the TPM
    bucket is tight, re-compress at half budget before even considering a
    call at full size.
-9. **Delta screens** *(roadmap, accuracy-guarded)* — Groq calls are
-   stateless, so eliding the screen is unsafe (the model never saw the
-   ids). Safe variant: full screen on step 0; later steps send changed
-   nodes + a compact id/role index (~2 tok/node). Full refresh is forced
-   after any verify failure or ambiguity — delta complexity is where
-   accuracy bugs breed, hence roadmap, not v1.
+9. **Delta screens** *(implemented, accuracy-guarded)* — Groq calls are
+   stateless, so eliding the screen entirely would be unsafe (the model
+   never saw the ids). Implemented variant: full screen on step 0; later
+   steps send changed/new nodes (by fingerprint vs previous snapshot,
+   value changes included) + a compact index of *all* interactive
+   id/role pairs, so every addressable element stays named. Delta is
+   disabled for the rest of the run after any failure (full refresh +
+   planner escalation) — the failure path always gets complete context.
 10. **Stable prompt prefix** *(implemented by construction)* — identical
     system prompt + format every call maximises any provider-side prefix
     caching and keeps outputs deterministic at temperature 0.
@@ -78,13 +88,18 @@ Per-call anatomy, naive vs this design:
 11. **Macro tools** *(implemented)* — `open_url`, `shell`, `shortcut`
     replace ~5 micro-clicks (open browser → focus bar → type → Enter)
     with 1 call, ~80% fewer steps and tokens.
-12. **Delegate gating** *(implemented)* — fast model only; the expensive
-    planner tier is entered solely on an explicit `delegate`, and only
-    planner steps pay planner-tier quota.
-13. **Batched independent actions** *(roadmap)* — one reply carrying an
-    ordered action array (type-email, type-password, click-submit) with
-    per-action verification and abort-on-first-failure. Only for actions
-    the planner marks independent; dependent steps stay in the loop.
+12. **Delegate gating + escalate-on-fail** *(implemented)* — fast model
+    first; the planner tier is entered on an explicit `delegate`, when
+    the delegate memo says this state delegated before (skipping the
+    fast call entirely), or automatically after any execute/verify
+    failure. Cheap-tier attempts are safe because verification gates
+    them; failures escalate instead of being trusted.
+13. **Batched independent actions** *(implemented)* — one reply may carry
+    an action array (`{"tool":"batch","actions":[...]}` via
+    `IBrain::nextActions`); the orchestrator executes them in order with
+    per-action confirmation, fingerprint resolution and verification,
+    aborting the batch (and replanning) on first failure. Dependent
+    steps still belong in the planner loop.
 14. **Speculative pre-calls** *(roadmap, default OFF)* — fire only when
     (a) bucket is near-full, (b) screen generation is stable, (c) partial
     transcript is stable; discard if the final transcript differs. Burns
@@ -120,10 +135,13 @@ Per-call anatomy, naive vs this design:
 21. **Circuit breaker** *(roadmap)* — after N consecutive 429s, open the
     circuit for ~30 s (rules-only mode), then half-open probe. Prevents
     retry storms turning a blip into a lockout.
-22. **Provider telemetry feedback** *(implemented in GroqBrain)* —
-    `x-ratelimit-remaining-tokens/requests` parsed per response;
-    roadmap: feed these straight into bucket levels so local state
-    tracks provider state exactly.
+22. **Provider telemetry feedback** *(implemented)* — `GroqBrain` parses
+    `x-ratelimit-remaining-tokens/requests` per response; the
+    orchestrator syncs its buckets to the stricter of (local estimate,
+    provider remaining) after every successful call
+    (`TokenBucket::syncFromProvider`), so local pacing tracks provider
+    state exactly at up to `bucketUtilization` (default 90%) of
+    documented limits.
 
 ## E. Spread across capacity — legitimately
 
@@ -193,7 +211,15 @@ replans with full context.
 tasks × 4 planner steps (80 calls). Total: **140 calls/day** vs ~600
 calls and ~3M tokens/day if every step naively shipped full trees — and per-minute, token-bucket
 pacing at 70% of limits means peak usage sits far under 6k TPM / 30 RPM
-even if all 200 commands arrive in one hour. In practice the binding
+even if all 200 commands arrive in one hour. The implemented bundle
+for doubling commands/day from here — learned rules + phrase expansion
+(paid share down), batched actions + delegate memo (calls/task down),
+tight-first/delta screens (tokens/call down), telemetry-synced buckets
+at 90% utilisation (usable quota up) — reaches that 2× in this profile
+with every cheap path verify-gated. Note there is deliberately no
+background/non-interactive Groq traffic to shift off-peak: every call
+is user-driven and interactive-priority, and speculative pre-calls
+remain off (see C14). In practice the binding
 constraint becomes the daily cap long before per-minute limits — which
 is why RPD pacing (D17) matters more than TPM heroics.
 
@@ -206,7 +232,10 @@ is why RPD pacing (D17) matters more than TPM heroics.
 | `requestsPerDay` | 0 (off) | your plan's RPD × 0.9 |
 | `maxRateLimitWaitMs` | 3000 | longest acceptable stall before aborting |
 | `treeTokenBudget` / `maxNodes` | 400 / 40 | smaller (250/25) on tight tiers |
-| `maxTokensFast` / `maxTokensPlanner` | 80 / 512 | keep tiny; JSON actions need little |
+| `maxTokensFast` / `maxTokensPlanner` | 48 / 512 | keep tiny; JSON actions need little |
+| `adaptiveFirstBudget` | 220 | tight-first screen budget; escalates to `treeTokenBudget` on failure |
+| `bucketUtilization` / `bucketSmoothWindowSec` | 0.9 / 60 | fraction of documented limits to self-impose; smoothing window |
+| `learnedRulesPath` / `maxLearnedRules` | "" (RAM) / 512 | persist learned rules as JSON; FIFO cap |
 | `useDecisionCache` / `useRuleEngine` | true | leave on |
 | `fastModelChain` | gpt-oss-20b → llama-3.1-8b-instant | ordered same-tier fallbacks (per-model quotas) |
 | `plannerModelChain` | llama-3.3-70b → gpt-oss-120b | ordered planner fallbacks; never mixes tiers |

@@ -1,5 +1,6 @@
 #include "galileo/compressor.hpp"
 #include <algorithm>
+#include <unordered_set>
 
 namespace galileo {
 namespace {
@@ -48,8 +49,8 @@ Compressor::Result Compressor::compress(const UiSnapshot& snap,
     for (size_t k = 0; k < take; k++) {
         const UiNode& n = snap.nodes[scored_[k].second];
         std::string line = "#" + std::to_string(n.id) + " [" + n.role + "] " +
-                           truncateStr(n.name, 40);
-        if (!n.value.empty()) line += " = \"" + truncateStr(n.value, 30) + "\"";
+                           truncateStr(n.name, 24);
+        if (!n.value.empty()) line += " = \"" + truncateStr(n.value, 20) + "\"";
         if (n.destructive) line += " (destructive)";
         lines_.push_back(std::move(line));
     }
@@ -83,6 +84,71 @@ Compressor::Result Compressor::compress(const UiSnapshot& snap,
     cachedPrompt_ = prompt;
     cachedTokens_ = tokens;
     return {prompt, tokens, false};
+}
+
+
+Compressor::Result Compressor::compressDelta(const UiSnapshot& snap,
+                                             const UiSnapshot& prev,
+                                             const std::string& transcript,
+                                             size_t tokenBudget, size_t maxNodes) {
+    std::vector<std::string> words = tokenizeWords(transcript);
+    // Fingerprints present (with fields) in the previous snapshot.
+    std::unordered_set<uint64_t> prevFps;
+    prevFps.reserve(prev.nodes.size() * 2);
+    for (auto& n : prev.nodes) prevFps.insert(n.fingerprint());
+
+    // Changed = interactive now (enabled/on-screen) and either new or
+    // fingerprint-absent before (fingerprint covers role+name+geometry;
+    // value-only changes are caught by re-checking value by id below).
+    std::vector<std::pair<int, size_t>> changed;
+    std::vector<std::string> indexParts;
+    for (size_t i = 0; i < snap.nodes.size(); i++) {
+        const UiNode& n = snap.nodes[i];
+        if (!n.enabled || n.offscreen || !isInteractiveRole(n.role)) continue;
+        indexParts.push_back("#" + std::to_string(n.id) + " " + n.role);
+        bool isNew = prevFps.count(n.fingerprint()) == 0;
+        bool valueChanged = false;
+        if (!isNew) {
+            const UiNode* before = prev.findByFingerprint(n.fingerprint());
+            valueChanged = before && before->value != n.value;
+        }
+        if (isNew || valueChanged) {
+            int score = 0;
+            for (auto& w : words)
+                if (containsCi(n.name, w)) score++;
+            changed.emplace_back(score, i);
+        }
+    }
+    std::sort(changed.begin(), changed.end(),
+              [&](const std::pair<int,size_t>& a, const std::pair<int,size_t>& b) {
+                  if (a.first != b.first) return a.first > b.first;
+                  return snap.nodes[a.second].id < snap.nodes[b.second].id;
+              });
+
+    std::string out = "app=" + snap.app + " window=\"" + snap.windowTitle +
+                      "\"\n[delta vs previous screen; unchanged details elided]\n";
+    size_t take = std::min(maxNodes, changed.size());
+    for (size_t k = 0; k < take; k++) {
+        const UiNode& n = snap.nodes[changed[k].second];
+        out += "#" + std::to_string(n.id) + " [" + n.role + "] " +
+               truncateStr(n.name, 24);
+        if (!n.value.empty()) out += " = \"" + truncateStr(n.value, 20) + "\"";
+        if (n.destructive) out += " (destructive)";
+        out.push_back('\n');
+    }
+    out += "[all interactive ids: ";
+    for (size_t i = 0; i < indexParts.size(); i++) {
+        if (i) out += ", ";
+        out += indexParts[i];
+        if (estimateTokens(out) > tokenBudget) { out += "..."; break; }
+    }
+    out += "]";
+    size_t tokens = estimateTokens(out);
+    if (tokens > tokenBudget) {
+        out = truncateStr(out, tokenBudget * 4);
+        tokens = estimateTokens(out);
+    }
+    return {out, tokens, false};
 }
 
 }  // namespace galileo

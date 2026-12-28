@@ -311,3 +311,18 @@ openai/gpt-oss-120b`), `makeGroqLadder()` factory building one pinned
 tried first; `fallbackCount()`/`lastFastIndex()` telemetry). Groq quotas
 are per-model, so same-tier fallback multiplies effective quota with no
 accuracy change and no waiting. See `docs/RATE_LIMITS.md` §E23.
+
+---
+
+## Addendum 5 (2026-12-28): 2x commands/day bundle
+
+Implemented (135 tests): learned rules with JSON persistence and
+fingerprint replay; rule expansion (hit/choose/pick/write verbs, fuzzy
+one-typo matching, noun-only clicks, number words, clause composition
+re-matched per step); delegate memo; negative-action memo; adaptive
+tight-first compression with full-budget escalation on failure; delta
+screens (changed nodes + full id index, disabled after any failure);
+batched multi-action replies with per-action verification;
+escalate-to-planner on failure; tolerant (interactive-fingerprint)
+decision-cache keys; telemetry-synced smoothed buckets at 90%
+utilisation. See `docs/RATE_LIMITS.md` for the full taxonomy.

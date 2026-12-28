@@ -35,5 +35,9 @@ JsonValue parseJson(const std::string& text);  // throws std::runtime_error
 std::string jsonEscape(const std::string& s);
 std::string actionToJson(const Action& a);
 Action parseAction(const std::string& json);   // throws on malformed/unknown
+// Parse a reply that may be a single action or a batch:
+// {"tool":"batch","actions":[{...},{...}]}. Throws on malformed/unknown.
+std::vector<Action> parseActions(const std::string& json);
+Action actionFromValue(const JsonValue& v);    // throws on malformed/unknown
 
 }  // namespace galileo

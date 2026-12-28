@@ -22,6 +22,12 @@ public:
         if (tokens_ >= estTokens) { tokens_ -= estTokens; return true; }
         return false;
     }
+    // Provider telemetry sync: trust the stricter of local estimate and
+    // provider-reported remaining quota (header x-ratelimit-remaining-*).
+    void syncFromProvider(double remaining, int64_t nowMs) {
+        refill(nowMs);
+        if (remaining >= 0) tokens_ = std::min({capacity_, tokens_, remaining});
+    }
     double available(int64_t nowMs) { refill(nowMs); return tokens_; }
 
     // Milliseconds until `est` tokens would be available (0 if already).

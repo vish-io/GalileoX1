@@ -24,6 +24,15 @@ public:
     Result compress(const UiSnapshot& snap, const std::string& transcript,
                     size_t tokenBudget, size_t maxNodes);
 
+    // Delta screen for planner steps > 0: header + changed/new interactive
+    // nodes (by fingerprint vs prev) + compact id/role index of everything
+    // interactive. Stateless-safe: every currently-addressable id is still
+    // named; only unchanged details are elided. Full refresh is forced by
+    // the caller after any failure (see Orchestrator).
+    Result compressDelta(const UiSnapshot& snap, const UiSnapshot& prev,
+                         const std::string& transcript, size_t tokenBudget,
+                         size_t maxNodes);
+
     // Speculative pre-build during speech (streaming partial transcript).
     void prewarm(const UiSnapshot& snap, const std::string& partialTranscript,
                  size_t tokenBudget, size_t maxNodes) {

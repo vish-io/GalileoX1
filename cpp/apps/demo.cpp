@@ -132,6 +132,21 @@ int main() {
                     ladder.fallbackCount());
     }
 
+    // 6) Learned rules: a verified brain decision replays locally next
+    //    time the same command meets the same element — zero quota.
+    {
+        Orchestrator orch;
+        MemoryOsAgent os(demoSnap());
+        MockBrain brain({Action::click(3), Action::done("clicked")});
+        auto r1 = orch.run("press the main action", brain, os);
+        show("6a. First time — brain decides, verifies, learns", r1, os,
+             brain.callCount());
+        MemoryOsAgent os2(demoSnap());
+        MockBrain empty({});
+        auto r2 = orch.run("press the main action", empty, os2);
+        show("6b. Repeat — learned rule replays locally", r2, os2, empty.callCount());
+    }
+
     std::printf("\nRule path = 0 LLM calls. Brain paths locally cost the same\n"
                 "fractions of a millisecond; production adds the Groq round-trip.\n");
     return 0;

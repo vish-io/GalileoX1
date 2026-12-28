@@ -102,11 +102,13 @@ struct SleepBrain : IBrain {
 // OS stub whose typeInto claims success but never writes (verify must fail).
 struct NoWriteOs : IOsAgent {
     UiSnapshot snap;
+    int typeCalls = 0;
     UiSnapshot snapshot() const override { return snap; }
     uint64_t generation() const override { return snap.generation; }
     std::string foregroundApp() const override { return snap.app; }
     ExecResult click(uint32_t) override { return ExecResult::success(); }
     ExecResult typeInto(uint32_t, const std::string&) override {
+        ++typeCalls;
         return ExecResult::success();  // lies: value unchanged
     }
     ExecResult scroll(ScrollDir, int) override { return ExecResult::success(); }
@@ -381,6 +383,12 @@ static void testRateLimitHelpers() {
     tb.tryAcquire(100, 0);
     int64_t w = tb.msUntilAvailable(50, 0);
     CHECK(w > 0 && w <= 100, "msUntilAvailable estimates refill (50tok @1/ms ~= 50ms)");
+    TokenBucket sb(100, 6000, 0);
+    sb.tryAcquire(90, 0);
+    sb.syncFromProvider(50, 0);
+    CHECK(sb.available(0) == 10, "telemetry sync keeps the stricter local estimate");
+    sb.syncFromProvider(5, 0);
+    CHECK(sb.available(0) == 5, "telemetry sync adopts stricter provider quota");
 }
 
 static void testLadder() {
@@ -454,7 +462,9 @@ static void testOrchestratorLadder() {
 }
 
 static void testDecisionCache() {
-    Orchestrator orch;
+    Config cfg;
+    cfg.useLearnedRules = false;  // isolate decision cache from learned layer
+    Orchestrator orch(cfg);
     MemoryOsAgent os(baseSnap());
     MockBrain brain({Action::click(3), Action::done("one"), Action::done("two")});
     auto r1 = orch.run("frobnicate the widget", brain, os);
@@ -558,6 +568,230 @@ static void testExtraRules() {
     }
 }
 
+
+struct CapturingBrain : IBrain {
+    std::vector<Action> script;
+    size_t idx = 0;
+    std::vector<size_t> screenTokens;
+    int calls = 0;
+    std::vector<Action> nextActions(const BrainRequest& req) override {
+        ++calls;
+        screenTokens.push_back(estimateTokens(req.screen));
+        if (idx >= script.size()) return {Action::done("end")};
+        return {script[idx++]};
+    }
+    Action nextAction(const BrainRequest& req) override {
+        auto v = nextActions(req);
+        return v.empty() ? Action::done("") : v[0];
+    }
+    int callCount() const override { return calls; }
+};
+
+struct BatchBrain : IBrain {
+    int calls = 0;
+    std::vector<Action> nextActions(const BrainRequest&) override {
+        if (++calls == 1)
+            return {Action::click(3), Action::scroll(ScrollDir::Down, 2)};
+        return {Action::done("batched")};
+    }
+    Action nextAction(const BrainRequest& req) override {
+        auto v = nextActions(req);
+        return v.empty() ? Action::done("") : v[0];
+    }
+    int callCount() const override { return calls; }
+};
+
+static void testLearnedRules() {
+    Config cfg;
+    cfg.useRuleEngine = false;  // isolate learned layer
+    Orchestrator orch(cfg);
+    {
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({Action::click(3), Action::done("clicked")});
+        auto r1 = orch.run("press the main action", brain, os);
+        CHECK(r1.completed && brain.callCount() == 2, "learned: first run via brain + learned");
+    }
+    {
+        UiSnapshot renum = baseSnap();
+        for (auto& n : renum.nodes) if (n.id == 3) n.id = 13;  // same fp, new id
+        MemoryOsAgent os2(renum);
+        MockBrain brain2({});  // throws if consulted
+        auto r2 = orch.run("press the main action", brain2, os2);
+        CHECK(r2.completed && brain2.callCount() == 0, "learned: replay needs no brain");
+        CHECK(callsContain(os2, "click#13"), "learned: replay resolved fresh id by fingerprint");
+        CHECK(notesContain(r2, "learned rule replay"), "learned: replay noted");
+    }
+    {   // learned destructive replay is still confirmation-gated
+        Config c2; c2.useRuleEngine = false;
+        Orchestrator o2(c2);
+        MemoryOsAgent os(baseSnap());
+        MockBrain b1({Action::click(4), Action::done("deleted")});
+        auto r1 = o2.run("delete right now please", b1, os,
+                        [](const Action&) { return true; });
+        CHECK(r1.completed, "learned: destructive learned with confirmation");
+        MemoryOsAgent os3(baseSnap());
+        MockBrain b2({});
+        auto r2 = o2.run("delete right now please", b2, os3,
+                        [](const Action&) { return false; });
+        CHECK(r2.declined && os3.calls().empty(),
+              "learned: replay without confirmation is declined");
+    }
+}
+
+static void testLearnedPersistence() {
+    const char* path = "/tmp/galileo_learned_test.json";
+    std::remove(path);
+    Config cfg;
+    cfg.useRuleEngine = false;
+    cfg.learnedRulesPath = path;
+    {
+        Orchestrator o1(cfg);
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({Action::click(3), Action::done("clicked")});
+        auto r = o1.run("press the main action", brain, os);
+        CHECK(r.completed, "learned persist: first run completes and saves");
+    }
+    {
+        Orchestrator o2(cfg);  // loads from disk in ctor
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({});
+        auto r = o2.run("press the main action", brain, os);
+        CHECK(r.completed && brain.callCount() == 0 && callsContain(os, "click#3"),
+              "learned persist: replayed after restart with no brain");
+    }
+    std::remove(path);
+}
+
+static void testDelegateMemo() {
+    Config cfg;
+    cfg.useRuleEngine = false;
+    Orchestrator orch(cfg);
+    MemoryOsAgent os(baseSnap());
+    MockBrain brain({Action::delegate("complex"), Action::done("one"),
+                     Action::done("two")});
+    auto r1 = orch.run("frobnicate widget", brain, os);
+    CHECK(r1.completed && r1.brainCalls == 2 && r1.plannerUsed, "delegate memo: first run routes via fast");
+    MemoryOsAgent os2(baseSnap());
+    auto r2 = orch.run("frobnicate widget", brain, os2);
+    CHECK(r2.completed && r2.brainCalls == 1 && r2.plannerUsed,
+          "delegate memo: repeat goes straight to planner (1 call)");
+    CHECK(notesContain(r2, "delegate memo hit"), "delegate memo: hit noted");
+}
+
+static void testAdaptiveCompression() {
+    Config cfg;
+    cfg.useRuleEngine = false;
+    cfg.useLearnedRules = false;
+    Orchestrator orch(cfg);
+    NoWriteOs os;
+    UiSnapshot big;
+    big.app = "Big"; big.windowTitle = "W"; big.generation = 3;
+    big.nodes.push_back(node(1, "textbox", "Email"));
+    for (int i = 2; i <= 300; i++)
+        big.nodes.push_back(node((uint32_t)i, "button",
+                                 ("Element invoice total submit long label " +
+                                  std::to_string(i)).c_str()));
+    os.snap = big;
+    CapturingBrain brain;
+    brain.script = {Action::typeText(1, "hello"), Action::done("recovered")};
+    auto rep = orch.run("frobnicate widget", brain, os);
+    CHECK(rep.completed, "adaptive: recovers after verify failure");
+    CHECK(brain.screenTokens.size() == 2 && brain.screenTokens[0] <= 240,
+          "adaptive: first screen uses the tight budget");
+    CHECK(brain.screenTokens[1] > brain.screenTokens[0],
+          "adaptive: failure escalates to the full budget");
+    CHECK(notesContain(rep, "escalating to planner"), "adaptive: failure escalates tier");
+    CHECK(rep.plannerUsed, "adaptive: planner used after failure");
+}
+
+static void testDeltaScreen() {
+    UiSnapshot prev;
+    prev.app = "App"; prev.windowTitle = "W"; prev.generation = 1;
+    prev.nodes = {node(1, "button", "Alpha"), node(2, "textbox", "Email")};
+    UiSnapshot cur = prev;
+    cur.generation = 2;
+    cur.nodes[1].value = "x@y.z";
+    cur.nodes.push_back(node(3, "button", "Invoice total"));
+    Compressor c;
+    auto r = c.compressDelta(cur, prev, "invoice", 400, 40);
+    CHECK(r.prompt.find("Invoice total") != std::string::npos, "delta: new node shown");
+    CHECK(r.prompt.find("x@y.z") != std::string::npos, "delta: changed value shown");
+    CHECK(r.prompt.find("Alpha") == std::string::npos, "delta: unchanged detail elided");
+    CHECK(r.prompt.find("[all interactive ids:") != std::string::npos, "delta: id index present");
+    CHECK(r.tokens <= 400, "delta: within token budget");
+}
+
+static void testBatchActions() {
+    Config cfg;
+    cfg.useRuleEngine = false;
+    Orchestrator orch(cfg);
+    MemoryOsAgent os(baseSnap());
+    BatchBrain brain;
+    auto rep = orch.run("frobnicate widget", brain, os);
+    CHECK(rep.completed && rep.brainCalls == 2, "batch: 1 batched call + done call");
+    CHECK(callsContain(os, "click#3") && callsContain(os, "scroll:down:2"),
+          "batch: both independent actions executed from one reply");
+}
+
+static void testNegativeMemo() {
+    Config cfg;
+    cfg.useRuleEngine = false;
+    cfg.useLearnedRules = false;
+    Orchestrator orch(cfg);
+    NoWriteOs os;
+    os.snap = baseSnap();
+    MockBrain brain({Action::typeText(1, "hello"), Action::typeText(1, "hello"),
+                     Action::done("gave up gracefully")});
+    auto rep = orch.run("write something somewhere", brain, os);
+    CHECK(rep.completed, "negative memo: run still completes via done");
+    CHECK(os.typeCalls == 1, "negative memo: known-failing action not re-executed");
+    CHECK(notesContain(rep, "negative memo"), "negative memo: skip noted");
+    CHECK(rep.plannerUsed, "negative memo: failure escalated to planner");
+}
+
+static void testRuleExpansion() {
+    Orchestrator orch;
+    {
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({});
+        auto rep = orch.run("hit submit", brain, os);
+        CHECK(rep.completed && callsContain(os, "click#3"), "rules: 'hit' verb");
+    }
+    {
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({});
+        auto rep = orch.run("click submitt", brain, os);
+        CHECK(rep.completed && callsContain(os, "click#3"), "rules: one-typo fuzzy match");
+    }
+    {
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({});
+        auto rep = orch.run("the submit button", brain, os);
+        CHECK(rep.completed && callsContain(os, "click#3"), "rules: noun-only click");
+    }
+    {
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({});
+        auto rep = orch.run("write hello into email", brain, os);
+        CHECK(rep.completed && callsContain(os, "type#1:hello"), "rules: 'write into' verb");
+    }
+    {
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({});
+        auto rep = orch.run("scroll down three", brain, os);
+        CHECK(rep.completed && callsContain(os, "scroll:down:3"), "rules: number word amount");
+    }
+    {
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({});
+        auto rep = orch.run("open https://example.com and click submit", brain, os);
+        CHECK(rep.completed && brain.callCount() == 0, "rules: clause composition, zero brain");
+        CHECK(callsContain(os, "open_url:https://example.com") &&
+                  callsContain(os, "click#3"),
+              "rules: composed clauses executed in order");
+    }
+}
+
 static void testPrewarm() {
     Orchestrator orch;
     UiSnapshot snap = baseSnap();
@@ -588,6 +822,14 @@ int main() {
     testRetryAfterWaits();
     testDailyBudget();
     testExtraRules();
+    testLearnedRules();
+    testLearnedPersistence();
+    testDelegateMemo();
+    testAdaptiveCompression();
+    testDeltaScreen();
+    testBatchActions();
+    testNegativeMemo();
+    testRuleExpansion();
     testPrewarm();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

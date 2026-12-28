@@ -174,8 +174,7 @@ std::string actionToJson(const Action& a) {
     return o.str();
 }
 
-Action parseAction(const std::string& json) {
-    JsonValue v = parseJson(json);
+Action actionFromValue(const JsonValue& v) {
     if (v.type != JsonValue::Type::Obj) throw std::runtime_error("action must be a JSON object");
     const JsonValue* tool = v.find("tool");
     if (!tool || tool->type != JsonValue::Type::Str)
@@ -217,6 +216,26 @@ Action parseAction(const std::string& json) {
     } else if (t == "done") { a.type = ActionType::Done; a.reply = getStr("reply"); }
     else throw std::runtime_error("unknown tool \"" + t + "\"");
     return a;
+}
+
+Action parseAction(const std::string& json) {
+    return actionFromValue(parseJson(json));
+}
+
+std::vector<Action> parseActions(const std::string& json) {
+    JsonValue v = parseJson(json);
+    if (v.type == JsonValue::Type::Obj) {
+        const JsonValue* tool = v.find("tool");
+        if (tool && tool->type == JsonValue::Type::Str && tool->str == "batch") {
+            const JsonValue* acts = v.find("actions");
+            if (!acts || acts->type != JsonValue::Type::Arr)
+                throw std::runtime_error("batch reply missing array \"actions\"");
+            std::vector<Action> out;
+            for (auto& el : acts->arr) out.push_back(actionFromValue(el));
+            return out;
+        }
+    }
+    return {actionFromValue(v)};
 }
 
 }  // namespace galileo

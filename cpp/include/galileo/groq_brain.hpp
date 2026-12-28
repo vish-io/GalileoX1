@@ -20,6 +20,7 @@ public:
               std::string modelOverride = "");
     ~GroqBrain() override;
     Action nextAction(const BrainRequest& req) override;
+    std::vector<Action> nextActions(const BrainRequest& req) override;
     int callCount() const override { return calls_; }
 
     // Rate-limit telemetry from the last response headers (-1 = unknown).
