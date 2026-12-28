@@ -269,3 +269,18 @@ the 600 ms bottleneck in any of them — Groq round-trips are — so the
 Rust architecture above is unaffected; C++ is the fallback if
 development must happen inside that sandbox. Full numbers:
 `docs/BENCHMARKS.md`, sources in `bench/`.
+
+---
+
+## Addendum 2 (2026-12-28): C++ chosen as the implementation language
+
+Decision: **C++17** (`cpp/`, Makefile + CMake). Rationale and measurements
+in `docs/BENCHMARKS.md`; the architecture above (two-tier brain, UIA/AX
+seam, token budgeting, latency budget) is unchanged — only the language
+changed, because C++ is the fastest language that compiles and is fully
+testable in the authoring sandbox, with identical native FFI surface to
+the Rust design. `docs/ULTRAFAST.md` describes the speed/flawlessness
+techniques now implemented in the C++ core (rule fast-path, prewarming,
+fingerprint re-resolution, verify-after-act, guard ladder) with 59
+passing tests. The Rust workspace remains in-tree as the original
+skeleton; C++ is the path forward.

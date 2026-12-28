@@ -7,13 +7,24 @@ Groq model for simple commands (~150–220 ms, one round-trip), and a larger
 Groq planner model only when a command is genuinely multi-step — all sized
 to a **~360–560 ms end-to-end budget** and to Groq's free-tier limits.
 
-> Status: architecture + workspace skeleton (Milestone 1). The two-tier
-> orchestrator, UI-tree compression, token budgeting and latency reporting
-> are implemented and unit-tested; real UIA/AX driving, mic capture and the
-> ONNX models land in Milestones 2–4. See the plan for the honest state of
-> every piece.
+> Status: **C++ is the chosen implementation language** (`cpp/`, 59 tests
+> passing, demo narrates rule/planner/stale-id/confirmation paths with
+> timings). The two-tier orchestrator, UI-tree compression, token budgeting
+> and latency reporting are implemented and unit-tested; real UIA/AX
+> driving, mic capture and the ONNX models land in Milestones 2–4. See
+> `docs/ULTRAFAST.md` for the speed/flawlessness design and `docs/PLAN.md`
+> for the honest state of every piece.
 
 ## Quick start
+
+**C++ (chosen implementation language — see `docs/BENCHMARKS.md`):**
+
+```sh
+make -C cpp test   # 59 tests: rules, planner loop, stale-id recovery, guards…
+make -C cpp demo   # narrated scenarios with per-stage timings
+```
+
+**Rust skeleton (original M1):**
 
 ```sh
 cargo test --workspace          # logic tests (mock brain/OS, run anywhere)

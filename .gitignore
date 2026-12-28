@@ -4,3 +4,5 @@ models/
 .env
 config.toml
 .DS_Store
+
+cpp/build/
