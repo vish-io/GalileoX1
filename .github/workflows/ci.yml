@@ -52,9 +52,16 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: GalileoX1-windows-x64
-          path: |
-            cpp/build/Release/galileo-setup.exe
-            cpp/build/Release/galileo-demo.exe
+          path: cpp/build/Release/GalileoX1.exe
+      - name: Build macOS app
+        if: matrix.os == 'macos-latest'
+        run: make -C cpp CXX=clang++ build/GalileoX1
+      - name: Upload macOS app
+        if: matrix.os == 'macos-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GalileoX1-macos
+          path: cpp/build/GalileoX1
       - name: Demo smoke test (C++)
         if: matrix.os == 'ubuntu-latest'
         run: make -C cpp demo CXX=g++

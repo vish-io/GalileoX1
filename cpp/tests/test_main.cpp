@@ -4,6 +4,7 @@
 #include "galileo/audio.hpp"
 #include "galileo/brain.hpp"
 #include "galileo/compressor.hpp"
+#include "galileo/demo_runner.hpp"
 #include "galileo/json.hpp"
 #include "galileo/groq_brain.hpp"
 #include "galileo/groq_key.hpp"
@@ -938,6 +939,17 @@ static void testCohereTranscriberErrors() {
 }
 
 
+
+static void testEmbeddedDemo() {
+    std::string out = runEmbeddedDemo();
+    CHECK(out.find("local rule, no brain") != std::string::npos,
+          "demo: rule scenario present");
+    CHECK(out.find("confirmation denied") != std::string::npos,
+          "demo: destructive-denied scenario present");
+    CHECK(out.find("brain calls: 0") != std::string::npos,
+          "demo: rule path uses zero brain calls");
+}
+
 static void testModelDiscovery() {
     namespace fs = std::filesystem;
     fs::path root = fs::temp_directory_path() / "galileo_test_discovery";
@@ -1049,6 +1061,7 @@ int main() {
     testAppPaths();
     testCohereTranscriberErrors();
     testModelDiscovery();
+    testEmbeddedDemo();
     testPrewarm();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

@@ -8,32 +8,31 @@ GalileoX1 needs exactly two things before it can hear and think:
 Everything is driven by one small tool: `galileo-setup`
 (also built as `galileo`; same commands).
 
-## Graphical setup (Windows) — 3 steps, no commands
+## Graphical setup (Windows + macOS) — 3 steps, no commands
 
-Double-click **`GalileoX1-Setup.exe`** (in the Windows zip) and follow
-the wizard:
+Download the single app file — `GalileoX1.exe` (Windows) or `GalileoX1`
+(macOS, from the `GalileoX1-macos` CI artifact) — and double-click it.
+No zip, no installation. The app opens its setup wizard in your
+browser (served locally by the app itself on 127.0.0.1 with a per-run
+token; close the tab anytime and reopen the app to resume):
 
-1. **Speech model** — the wizard checks this PC automatically. If the
-   model already exists anywhere standard (GalileoX1 folder, Hugging
-   Face cache, Downloads, or `GALILEO_MODEL_PATH`), it says so and
-   offers **“Use found model”** — it verifies the checksum and installs
-   a local copy, no download. Otherwise click **“Download model”**
-   (progress bar; SHA-256 verified before installing). **“Choose
-   file…”** accepts a model file anywhere on disk.
-2. **Groq API key** — click *Get a free key*, paste your key, then
-   *Test & save key*. It is verified live against Groq and stored
-   owner-only on this PC.
-3. **Summary** — plain-language checklist; Finish when everything
-   shows ✓. You can also launch the demo from here.
+1. **Speech model** — checks this PC automatically (GalileoX1 folder,
+   Hugging Face cache, Downloads, `GALILEO_MODEL_PATH`). Found →
+   **Use found model** (checksum-verified local copy, no download).
+   Not found → **Download model** (progress bar; SHA-256 verified
+   before installing).
+2. **Groq API key** — **Get a free key** opens console.groq.com;
+   paste, **Test & save key** (live-verified, owner-only storage).
+3. **Done** — plain-language summary, built-in demo button,
+   **Finish & close**.
 
-The wizard is Windows-only for now (macOS users: use the CLI steps
-below — same actions). Everything after this section applies to the
-`galileo-setup` command-line tool, which power users may prefer.
+First-launch warnings (expected for unsigned builds): Windows
+SmartScreen → **More info → Run anyway**; macOS Gatekeeper →
+right-click the file → **Open** → **Open**.
 
-
-```bash
-galileo-setup download-model
-```
+Power users: the console `galileo-setup` and the native Win32 wizard
+(`GalileoX1-SetupWin32`, Windows dev builds only) perform the same
+steps. Everything below applies to `galileo-setup`.
 
 ## Setup 1 — download the speech model (command line)
 

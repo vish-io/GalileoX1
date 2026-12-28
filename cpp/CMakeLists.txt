@@ -47,10 +47,23 @@ target_link_libraries(galileo-demo PRIVATE galileo)
 add_executable(galileo-setup apps/setup.cpp)
 target_link_libraries(galileo-setup PRIVATE galileo)
 
+# GalileoX1 — the cross-platform app (embedded web wizard; Windows +
+# macOS + Linux from one source). No console window on Windows.
+add_executable(GalileoX1 apps/galileo_app.cpp)
+target_link_libraries(GalileoX1 PRIVATE galileo)
 if(WIN32)
-  add_executable(GalileoX1 WIN32 apps/setup_gui.cpp)
-  target_link_libraries(GalileoX1 PRIVATE galileo comctl32 shell32 comdlg32 gdi32)
+  set_target_properties(GalileoX1 PROPERTIES WIN32_EXECUTABLE ON)
+  target_link_libraries(GalileoX1 PRIVATE ws2_32)
+endif()
 if(MSVC)
   target_compile_options(GalileoX1 PRIVATE /utf-8)
 endif()
+
+# Native Win32 wizard (Windows-only alternate UI, same library).
+if(WIN32)
+  add_executable(GalileoX1SetupWin32 WIN32 apps/setup_gui.cpp)
+  target_link_libraries(GalileoX1SetupWin32 PRIVATE galileo comctl32 shell32 comdlg32 gdi32)
+  if(MSVC)
+    target_compile_options(GalileoX1SetupWin32 PRIVATE /utf-8)
+  endif()
 endif()

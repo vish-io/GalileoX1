@@ -29,12 +29,19 @@ endif
 
 BUILD := build
 ifeq ($(PLATFORM),Windows_NT)
-GUI_EXE := $(BUILD)/GalileoX1-Setup.exe
+GUI_EXE := $(BUILD)/GalileoX1-SetupWin32.exe
+APP_EXE := $(BUILD)/GalileoX1.exe
+APP_LDLIBS := -lws2_32
+APP_GUI := -mwindows
+else
+APP_EXE := $(BUILD)/GalileoX1
+APP_LDLIBS :=
+APP_GUI :=
 endif
 LIB_OBJ := $(LIB_SRC:src/%.cpp=$(BUILD)/%.o)
 HEADERS := $(wildcard include/galileo/*.hpp)
 
-all: $(BUILD)/galileo-tests $(BUILD)/galileo-demo $(BUILD)/galileo-setup $(GUI_EXE)
+all: $(BUILD)/galileo-tests $(BUILD)/galileo-demo $(BUILD)/galileo-setup $(APP_EXE)
 
 $(BUILD)/%.o: src/%.cpp $(HEADERS)
 	@mkdir -p $(BUILD)
@@ -50,8 +57,11 @@ $(BUILD)/galileo-setup: apps/setup.cpp $(LIB_OBJ) $(HEADERS)
 	$(CXX) $(CXXFLAGS) apps/setup.cpp $(LIB_OBJ) -o $@ $(LDLIBS)
 	cp $@ $(BUILD)/galileo
 
-$(BUILD)/GalileoX1-Setup.exe: apps/setup_gui.cpp $(LIB_OBJ) $(HEADERS)
+$(BUILD)/GalileoX1-SetupWin32.exe: apps/setup_gui.cpp $(LIB_OBJ) $(HEADERS)
 	$(CXX) $(CXXFLAGS) -mwindows apps/setup_gui.cpp $(LIB_OBJ) -o $@ $(LDLIBS) -lcomctl32 -lshell32 -lcomdlg32 -lgdi32
+
+$(APP_EXE): apps/galileo_app.cpp $(LIB_OBJ) $(HEADERS)
+	$(CXX) $(CXXFLAGS) $(APP_GUI) -pthread apps/galileo_app.cpp $(LIB_OBJ) -o $@ $(LDLIBS) $(APP_LDLIBS)
 
 test: $(BUILD)/galileo-tests
 	./$(BUILD)/galileo-tests
