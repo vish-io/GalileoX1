@@ -235,9 +235,16 @@ DWORD WINAPI detectThread(LPVOID p) {
     try {
         r->found = mm->discover();
         const std::string pinned = ModelManager::defaultSha256();
+        bool stdChecked = false, localChecked = false;
         for (auto& d : r->found) {
-            std::string hex, err;
-            bool ok = sha256FileHex(d.path.string(), hex, err) && hex == pinned;
+            bool ok = false;
+            const bool want = d.standardLocation ? !stdChecked : !localChecked;
+            if (want) {
+                if (d.standardLocation) stdChecked = true;
+                else localChecked = true;
+                std::string hex, err;
+                ok = sha256FileHex(d.path.string(), hex, err) && hex == pinned;
+            }
             r->verified.push_back(ok ? (char)1 : (char)0);
         }
     } catch (...) {
@@ -385,7 +392,8 @@ bool startThread(LPTHREAD_START_ROUTINE fn, LPVOID param) {
 
 void refreshButtons() {
     ::EnableWindow(g.btnPrimary, !g.modelBusy && !g.detectBusy);
-    ::EnableWindow(g.btnChoose, !g.modelBusy && !g.detectBusy);
+    ::EnableWindow(g.btnChoose,
+                   !g.modelBusy && !g.detectBusy && !g.modelReady);
     ::EnableWindow(g.nextBtn, g.page != PAGE_DEMO && !g.modelBusy);
     ::EnableWindow(g.backBtn, g.page != PAGE_MODEL && !g.modelBusy);
     ::EnableWindow(g.btnTestKey, !g.keyBusy);
@@ -507,7 +515,7 @@ void showPage(Page page) {
         setText(g.title, L"Built-in demo");
         setText(g.step, L"Step 3 of 3 · Runs entirely on this PC");
     }
-    setText(g.nextBtn, p3 ? L"Finish" : L"Next ›");
+    setText(g.nextBtn, (p3 || pd) ? L"Finish" : L"Next ›");
     refreshButtons();
     if (p1) refreshModelLabels();
     if (p2) refreshKeyExisting();
@@ -660,26 +668,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                    66, 496, 4, IDC_STEP + 100, g.fontSmall);
 
             // Page 1 — model
-            g.modelStatus = addCtl(L"STATIC", L"", stat | SS_LEFT, 24, 84,
-                                   496, 52, IDC_MODEL_STATUS, g.fontBody);
+            g.modelStatus = addCtl(
+                L"EDIT", L"",
+                WS_CHILD | WS_VISIBLE | ES_READONLY | ES_MULTILINE |
+                    ES_AUTOVSCROLL | WS_VSCROLL,
+                24, 84, 496, 62, IDC_MODEL_STATUS, g.fontBody);
             g.modelPath = addCtl(L"EDIT", L"",
                                  WS_CHILD | WS_VISIBLE | ES_READONLY |
-                                     ES_MULTILINE | ES_AUTOVSCROLL,
-                                 24, 140, 496, 38, IDC_MODEL_PATH, g.fontSmall);
+                                     ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
+                                 24, 150, 496, 38, IDC_MODEL_PATH, g.fontSmall);
             g.btnPrimary = addCtl(
                 L"BUTTON", L"Download model",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP, 24, 192, 190, 36, IDC_BTN_PRIMARY, g.fontBody);
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP, 24, 196, 190, 36,
+                IDC_BTN_PRIMARY, g.fontBody);
             g.btnChoose = addCtl(L"BUTTON", L"Choose file…",
-                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP, 226, 192,
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP, 226, 196,
                                  170, 36, IDC_BTN_CHOOSE, g.fontBody);
             g.modelNote = addCtl(
                 L"STATIC",
                 L"Already downloaded this model elsewhere? “Choose file…” "
                 L"lets GalileoX1 verify its checksum and install it "
                 L"locally — no need to move files by hand.",
-                stat, 24, 242, 496, 44, IDC_MODEL_NOTE, g.fontSmall);
+                stat, 24, 244, 496, 60, IDC_MODEL_NOTE, g.fontSmall);
             g.progress = addCtl(L"msctls_progress_class", L"",
-                                WS_CHILD | PBS_SMOOTH, 24, 294, 496, 18,
+                                WS_CHILD | PBS_SMOOTH, 24, 310, 496, 18,
                                 IDC_PROGRESS, g.fontBody);
             ::SendMessageW(g.progress, PBM_SETRANGE32, 0, 1000);
             ::ShowWindow(g.progress, SW_HIDE);
@@ -688,32 +700,34 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.keyExplain = addCtl(
                 L"STATIC",
                 L"GalileoX1 understands your words on this PC, then asks "
-                L"Groq's AI to plan each task. Paste a free API key and "
-                L"we'll test it live and store it only on this PC.",
-                stat, 24, 84, 496, 52, IDC_KEY_EXPLAIN, g.fontBody);
+                L"Groq's AI to plan each task. Paste a free API key — "
+                L"we test it live and store it only here.",
+                stat, 24, 84, 496, 66, IDC_KEY_EXPLAIN, g.fontBody);
             g.btnGetKey = addCtl(
                 L"BUTTON", L"Get a free key (opens browser)",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP, 24, 140, 250, 32,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP, 24, 158, 250, 32,
                 IDC_BTN_GETKEY, g.fontBody);
-            g.keyExisting = addCtl(L"STATIC", L"", stat, 24, 182, 496, 20,
+            g.keyExisting = addCtl(L"STATIC", L"", stat, 24, 200, 496, 20,
                                    IDC_KEY_EXISTING, g.fontBody);
             g.keyLabel = addCtl(L"STATIC", L"Paste your Groq API key:", stat,
-                                24, 212, 300, 18, IDC_KEY_LABEL, g.fontBody);
+                                24, 228, 300, 18, IDC_KEY_LABEL, g.fontBody);
             g.keyEdit = addCtl(L"EDIT", L"",
                                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP |
                                    ES_PASSWORD | ES_AUTOHSCROLL,
-                               24, 234, 496, 30, IDC_KEY_EDIT, g.fontBody);
+                               24, 250, 496, 30, IDC_KEY_EDIT, g.fontBody);
             g.btnTestKey = addCtl(L"BUTTON", L"Test && save key",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                  24, 278, 190, 36, IDC_BTN_TESTKEY, g.fontBody);
-            g.keyStatus = addCtl(L"STATIC", L"", stat, 24, 324, 496, 44,
-                                 IDC_KEY_STATUS, g.fontBody);
+                                  24, 290, 190, 36, IDC_BTN_TESTKEY, g.fontBody);
+            g.keyStatus = addCtl(L"EDIT", L"",
+                                 WS_CHILD | WS_VISIBLE | ES_READONLY |
+                                     ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
+                                 24, 334, 496, 34, IDC_KEY_STATUS, g.fontSmall);
 
-            // Page 3 — summary
-            g.summary = addCtl(L"STATIC", L"", stat, 24, 84, 496, 205,
+            // Page 3 — summary + demo output
+            g.summary = addCtl(L"STATIC", L"", stat, 24, 84, 496, 236,
                                IDC_SUMMARY, g.fontBody);
             g.btnDemo = addCtl(L"BUTTON", L"Run built-in demo",
-                               WS_CHILD | WS_VISIBLE | WS_TABSTOP, 24, 300,
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP, 24, 330,
                                190, 36, IDC_BTN_DEMO, g.fontBody);
             g.demoOutput = addCtl(L"EDIT", L"",
                                   WS_CHILD | WS_VISIBLE | WS_BORDER |
@@ -738,18 +752,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND: {
             RECT rc;
             ::GetClientRect(hwnd, &rc);
-            ::FillRect((HDC)wp, &rc, g.whiteBrush);
+            ::FillRect((HDC)wp, &rc,
+                       g.whiteBrush ? g.whiteBrush
+                                    : (HBRUSH)(COLOR_WINDOW + 1));
             return 1;
         }
         case WM_CTLCOLORSTATIC: {
             HDC hdc = (HDC)lp;
             ::SetBkColor(hdc, RGB(255, 255, 255));
-            const int id = ::GetDlgCtrlID((HWND)lp);
+            const int id = ::GetDlgCtrlID((HWND)wp);  // control HWND is in wParam
             ::SetTextColor(hdc, (id == IDC_STEP || id == IDC_MODEL_NOTE ||
                                  id == IDC_KEY_EXPLAIN)
                                     ? RGB(0x59, 0x59, 0x59)
                                     : RGB(0x1A, 0x1A, 0x1A));
-            return (LRESULT)g.whiteBrush;
+            return (LRESULT)(g.whiteBrush ? g.whiteBrush
+                                          : (HBRUSH)(COLOR_WINDOW + 1));
         }
         case WM_COMMAND: {
             const int id = LOWORD(wp);
@@ -777,9 +794,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             ::SetFocus(g.keyEdit);
                         } else if (g.page == PAGE_KEY) {
                             showPage(PAGE_DONE);
-                        } else {
+                        } else if (g.page == PAGE_DONE) {
                             ::DestroyWindow(hwnd);
                         }
+                        // PAGE_DEMO: Next is disabled; ignore defensively.
                     }
                     break;
             }
@@ -942,6 +960,7 @@ int runSetupInner(HINSTANCE hInst, int nShow) {
     wc.lpszClassName = kClassName;
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     wc.hCursor = ::LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    wc.hIcon = ::LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
     ::RegisterClassW(&wc);
 
     g.hwnd = ::CreateWindowExW(0, kClassName, L"GalileoX1 Setup",

@@ -40,9 +40,19 @@ std::string humanSize(uint64_t bytes) {
     return buf;
 }
 
-const char* envOr(const char* name, const std::string& dflt) {
+std::string envOr(const char* name, const std::string& dflt) {
     const char* v = std::getenv(name);
-    return (v && *v) ? v : dflt.c_str();
+    return (v && *v) ? std::string(v) : dflt;
+}
+
+// discover() must never crash the CLI (std::filesystem can throw on
+// exotic paths); on any failure, simply report "nothing found".
+std::vector<ModelManager::DiscoveredModel> safeDiscover(ModelManager& mm) {
+    try {
+        return mm.discover();
+    } catch (...) {
+        return {};
+    }
 }
 
 std::string readHiddenLine() {
@@ -94,7 +104,7 @@ int cmdStatus() {
     // elsewhere on this PC (HF cache, Downloads, GALILEO_MODEL_PATH...).
     std::optional<ModelManager::DiscoveredModel> local;
     if (!modelOk) {
-        for (auto& d : mm.discover())
+        for (auto& d : safeDiscover(mm))
             if (!d.standardLocation) { local = d; break; }
     }
     std::printf("  %-18s %s\n", "",
@@ -145,7 +155,7 @@ int cmdDownloadModel(const std::vector<std::string>& args) {
     // downloading hundreds of MB again.
     bool usingLocal = false;
     if (opts.url.empty() && !opts.force && !mm.isInstalled()) {
-        for (auto& d : mm.discover()) {
+        for (auto& d : safeDiscover(mm)) {
             if (d.standardLocation) continue;
             opts.url = "file://" + d.path.string();
             if (d.path.filename().string() == ModelManager::defaultFileName() &&

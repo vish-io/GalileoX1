@@ -48,8 +48,12 @@ private:
 class EnergyVad {
 public:
     EnergyVad(float threshold = 0.02f, uint64_t silenceMs = 120, uint64_t frameMs = 10)
-        : threshold_(threshold),
-          silenceFramesToEnd_((int)((silenceMs / (frameMs ? frameMs : 1)) ?: 1)) {}
+        : threshold_(threshold) {
+        // NOTE: no GNU `?:` omitted-middle-operand here — MSVC rejects it
+        // (likely cause of the long-standing Windows CI C++ failure).
+        const uint64_t frames = silenceMs / (frameMs ? frameMs : 1);
+        silenceFramesToEnd_ = (int)(frames ? frames : 1);
+    }
     VadEvent pushFrame(const float* frame, size_t n);
 private:
     float threshold_;
