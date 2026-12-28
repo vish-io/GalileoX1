@@ -4,6 +4,7 @@
 // with no API key and no network.
 #include "galileo/types.hpp"
 #include <deque>
+#include <memory>
 #include <stdexcept>
 
 namespace galileo {
@@ -43,37 +44,71 @@ private:
     int calls_ = 0;
 };
 
-// Model ladder: tries an ordered chain of brains per tier. Groq quotas
-// are per-model, so fast model A returning 429 can fall through to fast
+// Fallback-model ladder: ordered chain of brains per tier. Groq quotas
+// are per-model, so fast model A returning 429 falls through to fast
 // model B (separate bucket) instead of waiting — same tier, same speed
-// class, so accuracy expectations are unchanged. Planner falls back only
-// within planner-tier brains; if the planner chain is empty, the fast
-// chain is used. Non-owning pointers: caller keeps brains alive.
+// class, so accuracy expectations are unchanged. Planner requests fall
+// back only within the planner chain; if it is empty, the fast chain is
+// used. Sticky: the last model that succeeded is tried first next time,
+// so an exhausted model isn't re-hit (and re-429'd) on every step.
+// Brains can be attached raw (caller keeps them alive — tests) or owned
+// via unique_ptr (factories, e.g. makeGroqLadder).
 class LadderBrain : public IBrain {
 public:
+    LadderBrain() = default;
     LadderBrain(std::vector<IBrain*> fastChain,
                 std::vector<IBrain*> plannerChain = {})
         : fast_(std::move(fastChain)), planner_(std::move(plannerChain)) {}
 
+    void addFastRaw(IBrain* b) { fast_.push_back(b); }
+    void addPlannerRaw(IBrain* b) { planner_.push_back(b); }
+    void addFast(std::unique_ptr<IBrain> b) {
+        fast_.push_back(b.get());
+        owned_.push_back(std::move(b));
+    }
+    void addPlanner(std::unique_ptr<IBrain> b) {
+        planner_.push_back(b.get());
+        owned_.push_back(std::move(b));
+    }
+
     Action nextAction(const BrainRequest& req) override {
-        const std::vector<IBrain*>& chain =
-            (req.usePlanner && !planner_.empty()) ? planner_ : fast_;
+        const bool usePlannerChain = req.usePlanner && !planner_.empty();
+        const std::vector<IBrain*>& chain = usePlannerChain ? planner_ : fast_;
+        int& preferred = usePlannerChain ? preferredPlanner_ : preferredFast_;
         if (chain.empty()) throw std::runtime_error("LadderBrain: empty chain");
+
+        // Try order: sticky favourite first, then the rest in chain order.
+        const int n = (int)chain.size();
+        const int first = (preferred >= 0 && preferred < n) ? preferred : 0;
         std::exception_ptr last;
-        for (IBrain* b : chain) {
+        for (int k = 0; k < n; k++) {
+            int idx = (k == 0) ? first : (k - 1 < first ? k - 1 : k);
+            if (k > 0 && idx == first) idx = k;  // shift past the favourite
             ++attempts_;
             try {
-                return b->nextAction(req);
+                Action a = chain[idx]->nextAction(req);
+                if (idx != first) ++fallbacks_;
+                preferred = idx;  // stick to what works
+                return a;
             } catch (...) {
                 last = std::current_exception();
             }
         }
         std::rethrow_exception(last);
     }
+
     int callCount() const override { return attempts_; }
+    int fallbackCount() const { return fallbacks_; }
+    int lastFastIndex() const { return preferredFast_; }
+    int lastPlannerIndex() const { return preferredPlanner_; }
+    size_t fastChainSize() const { return fast_.size(); }
+    size_t plannerChainSize() const { return planner_.size(); }
+
 private:
-    std::vector<IBrain*> fast_, planner_;
-    int attempts_ = 0;
+    std::vector<IBrain*> fast_, planner_;                    // non-owning views
+    std::vector<std::unique_ptr<IBrain>> owned_;             // owned brains
+    int preferredFast_ = -1, preferredPlanner_ = -1;         // sticky winners
+    int attempts_ = 0, fallbacks_ = 0;
 };
 
 }  // namespace galileo

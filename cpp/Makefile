@@ -27,18 +27,19 @@ endif
 
 BUILD := build
 LIB_OBJ := $(LIB_SRC:src/%.cpp=$(BUILD)/%.o)
+HEADERS := $(wildcard include/galileo/*.hpp)
 
 all: $(BUILD)/galileo-tests $(BUILD)/galileo-demo
 
-$(BUILD)/%.o: src/%.cpp
+$(BUILD)/%.o: src/%.cpp $(HEADERS)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD)/galileo-tests: tests/test_main.cpp $(LIB_OBJ)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
+$(BUILD)/galileo-tests: tests/test_main.cpp $(LIB_OBJ) $(HEADERS)
+	$(CXX) $(CXXFLAGS) tests/test_main.cpp $(LIB_OBJ) -o $@ $(LDLIBS)
 
-$(BUILD)/galileo-demo: apps/demo.cpp $(LIB_OBJ)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
+$(BUILD)/galileo-demo: apps/demo.cpp $(LIB_OBJ) $(HEADERS)
+	$(CXX) $(CXXFLAGS) apps/demo.cpp $(LIB_OBJ) -o $@ $(LDLIBS)
 
 test: $(BUILD)/galileo-tests
 	./$(BUILD)/galileo-tests

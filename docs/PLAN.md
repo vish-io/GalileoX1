@@ -299,3 +299,15 @@ Roadmap: learned rules, on-device classifier, delta screens with
 id-index, batched actions, circuit breaker, telemetry-fed buckets.
 Governing principle: under budget pressure we wait, shed, or ask —
 we never lower accuracy to stay fast.
+
+---
+
+## Addendum 4 (2026-12-28): fallback model chains
+
+Implemented: `Config::fastModelChain` / `plannerModelChain` (defaults
+`gpt-oss-20b → llama-3.1-8b-instant`, `llama-3.3-70b-versatile →
+openai/gpt-oss-120b`), `makeGroqLadder()` factory building one pinned
+`GroqBrain` per model, and a sticky `LadderBrain` (last successful model
+tried first; `fallbackCount()`/`lastFastIndex()` telemetry). Groq quotas
+are per-model, so same-tier fallback multiplies effective quota with no
+accuracy change and no waiting. See `docs/RATE_LIMITS.md` §E23.

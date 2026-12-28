@@ -132,6 +132,17 @@ Per-call anatomy, naive vs this design:
     `gpt-oss-20b` → `llama-3.1-8b-instant`; planner: `llama-3.3-70b` →
     `gpt-oss-120b`): a 429 on A fails over to B instantly, no wait, same
     speed/quality class. Planner never silently downgrades to fast.
+    **Sticky fallback:** the ladder remembers the last model that
+    succeeded and tries it first next time — an exhausted model is not
+    re-hit (and re-429'd) on every planner step. Fallbacks are metered
+    (`fallbackCount()`, `lastFastIndex()`). Build the production chain
+    with the factory from `Config` chains (one pinned `GroqBrain` per
+    model, each holding its own warm connection):
+    ```cpp
+    Config cfg;  // fastModelChain / plannerModelChain have sane defaults
+    auto brain = makeGroqLadder(apiKey, cfg);   // owning LadderBrain
+    auto rep = orch.run(transcript, *brain, os);
+    ```
 24. **Your own keys/workspaces** *(operational, with a bright line)* —
     if you legitimately hold keys in multiple of *your own* workspaces,
     rotating them multiplies quota. Use only keys you own, respect the
@@ -197,6 +208,8 @@ is why RPD pacing (D17) matters more than TPM heroics.
 | `treeTokenBudget` / `maxNodes` | 400 / 40 | smaller (250/25) on tight tiers |
 | `maxTokensFast` / `maxTokensPlanner` | 80 / 512 | keep tiny; JSON actions need little |
 | `useDecisionCache` / `useRuleEngine` | true | leave on |
+| `fastModelChain` | gpt-oss-20b → llama-3.1-8b-instant | ordered same-tier fallbacks (per-model quotas) |
+| `plannerModelChain` | llama-3.3-70b → gpt-oss-120b | ordered planner fallbacks; never mixes tiers |
 
 ## J. Deliberately not doing
 

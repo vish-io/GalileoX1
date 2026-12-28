@@ -4,6 +4,7 @@
 #include "galileo/brain.hpp"
 #include "galileo/compressor.hpp"
 #include "galileo/json.hpp"
+#include "galileo/groq_brain.hpp"
 #include "galileo/memory_os.hpp"
 #include "galileo/orchestrator.hpp"
 #include "galileo/token_bucket.hpp"
@@ -346,6 +347,15 @@ struct ThrowBrain : IBrain {
     int callCount() const override { return calls; }
 };
 
+struct ThrowOnceBrain : IBrain {
+    int calls = 0;
+    Action nextAction(const BrainRequest&) override {
+        if (++calls == 1) throw std::runtime_error("groq HTTP 429 retry-after: 30s");
+        return Action::done("direct");
+    }
+    int callCount() const override { return calls; }
+};
+
 struct RateLimitOnceBrain : IBrain {
     explicit RateLimitOnceBrain(std::string m) : msg(std::move(m)) {}
     std::string msg;
@@ -390,6 +400,57 @@ static void testLadder() {
     LadderBrain l2({&c, &d});
     CHECK(l2.nextAction(preq).type == ActionType::Click,
           "planner falls back to fast chain when planner chain empty");
+
+    // Sticky: after a fallback win, the winner is tried first next time,
+    // so the exhausted model is not re-hit (and re-429'd) every step.
+    ThrowOnceBrain once;
+    MockBrain good2({Action::done("fallback"), Action::done("sticky")});
+    LadderBrain l3({&once, &good2});
+    BrainRequest r3;
+    l3.nextAction(r3);
+    CHECK(once.calls == 1 && l3.lastFastIndex() == 1 && l3.fallbackCount() == 1,
+          "sticky: fell back once and remembered the winner");
+    l3.nextAction(r3);
+    CHECK(once.calls == 1 && good2.callCount() == 2 && l3.fallbackCount() == 1,
+          "sticky: second call goes straight to the winner");
+}
+
+static void testGroqFactory() {
+    Config cfg;
+    auto ladder = makeGroqLadder("test-key", cfg);
+    CHECK(ladder->fastChainSize() == 2 && ladder->plannerChainSize() == 2,
+          "factory: default chains are 2 fast + 2 planner models");
+    CHECK(ladder->lastFastIndex() == -1, "factory: ladder starts unsticky");
+    Config custom;
+    custom.fastModelChain = {"m1", "m2", "m3"};
+    custom.plannerModelChain = {"p1"};
+    auto l2 = makeGroqLadder("k", custom);
+    CHECK(l2->fastChainSize() == 3 && l2->plannerChainSize() == 1,
+          "factory: honours custom chains");
+    Config single;
+    single.fastModelChain.clear();
+    single.plannerModelChain.clear();
+    single.fastModel = "only-fast";
+    single.plannerModel = "only-planner";
+    auto l3 = makeGroqLadder("k", single);
+    CHECK(l3->fastChainSize() == 1 && l3->plannerChainSize() == 1,
+          "factory: empty chain falls back to single fast/planner model");
+}
+
+static void testOrchestratorLadder() {
+    Config cfg;
+    cfg.useRuleEngine = false;
+    Orchestrator orch(cfg);
+    MemoryOsAgent os(baseSnap());
+    ThrowBrain always429{"groq HTTP 429 retry-after: 30s"};
+    MockBrain good({Action::click(3), Action::done("via fallback model")});
+    LadderBrain ladder({&always429, &good});
+    auto rep = orch.run("frobnicate widget", ladder, os);
+    CHECK(rep.completed, "orchestrator+ladder completes via fallback model");
+    CHECK(rep.brainCalls == 2, "orchestrator sees only the 2 successful decisions");
+    CHECK(always429.calls == 1 && ladder.lastFastIndex() == 1 &&
+              ladder.fallbackCount() == 1,
+          "sticky ladder stops hammering the exhausted model");
 }
 
 static void testDecisionCache() {
@@ -520,6 +581,8 @@ int main() {
     testAudioAndStt();
     testRateLimitHelpers();
     testLadder();
+    testGroqFactory();
+    testOrchestratorLadder();
     testDecisionCache();
     testMidPlanRules();
     testRetryAfterWaits();

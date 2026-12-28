@@ -154,4 +154,23 @@ Action GroqBrain::nextAction(const BrainRequest& req) {
 #endif
 }
 
+std::unique_ptr<LadderBrain> makeGroqLadder(const std::string& apiKey,
+                                            const Config& cfg,
+                                            const std::string& baseUrl) {
+    auto ladder = std::make_unique<LadderBrain>();
+    const std::vector<std::string> fast =
+        cfg.fastModelChain.empty() ? std::vector<std::string>{cfg.fastModel}
+                                   : cfg.fastModelChain;
+    const std::vector<std::string> planner =
+        cfg.plannerModelChain.empty()
+            ? std::vector<std::string>{cfg.plannerModel}
+            : cfg.plannerModelChain;
+    for (const std::string& m : fast)
+        ladder->addFast(std::make_unique<GroqBrain>(apiKey, cfg, baseUrl, m));
+    for (const std::string& m : planner)
+        ladder->addPlanner(
+            std::make_unique<GroqBrain>(apiKey, cfg, baseUrl, m));
+    return ladder;
+}
+
 }  // namespace galileo

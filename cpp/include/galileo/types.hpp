@@ -104,6 +104,12 @@ struct Action {
 struct Config {
     std::string fastModel = "openai/gpt-oss-20b";
     std::string plannerModel = "llama-3.3-70b-versatile";
+    // Fallback chains (ordered; quotas are per-model so each entry is a
+    // fresh bucket). Empty chain -> falls back to the single model above.
+    std::vector<std::string> fastModelChain = {"openai/gpt-oss-20b",
+                                               "llama-3.1-8b-instant"};
+    std::vector<std::string> plannerModelChain = {"llama-3.3-70b-versatile",
+                                                  "openai/gpt-oss-120b"};
     uint64_t vadSilenceMs = 120;       // Silero min_silence_duration_ms (not 500)
     int maxTokensFast = 80;
     int maxTokensPlanner = 512;

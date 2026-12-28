@@ -60,6 +60,17 @@ struct RenumberBrain : IBrain {
     int callCount() const override { return calls; }
 };
 
+// Primary model that 429s once (exhausted quota), then would work again.
+struct RateLimitedOnceBrain : IBrain {
+    int calls = 0;
+    Action nextAction(const BrainRequest&) override {
+        if (++calls == 1)
+            throw std::runtime_error("groq HTTP 429 retry-after: 30s");
+        return Action::done("primary again");
+    }
+    int callCount() const override { return calls; }
+};
+
 int main() {
     std::printf("GalileoX1 C++ demo — local stages only (see header note)\n");
 
@@ -103,6 +114,22 @@ int main() {
                             [](const Action&) { return true; });
         show("4. Delegate + stale element (id renumbered) — fingerprint recovery", rep, os,
              brain.callCount());
+    }
+
+    // 5) Fallback models: primary 429s -> ladder falls to model B,
+    //    then sticks to B for the rest of the run (no re-hammering A).
+    {
+        Orchestrator orch;
+        MemoryOsAgent os(demoSnap());
+        RateLimitedOnceBrain primary;
+        MockBrain secondary({Action::click(3), Action::done("via fallback model")});
+        LadderBrain ladder({&primary, &secondary});
+        auto rep = orch.run("frobnicate the widget", ladder, os);
+        show("5. Fallback models: 429 on primary -> secondary (sticky)", rep, os,
+             ladder.callCount());
+        std::printf("   primary calls=%d (sticky winner index=%d, fallbacks=%d)\n",
+                    primary.callCount(), ladder.lastFastIndex(),
+                    ladder.fallbackCount());
     }
 
     std::printf("\nRule path = 0 LLM calls. Brain paths locally cost the same\n"
