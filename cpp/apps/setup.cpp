@@ -90,11 +90,24 @@ int cmdStatus() {
                 modelOk ? (modelVerified ? "installed (checksum OK)"
                                          : "installed (custom download)")
                         : "missing");
+    // If the standard location is empty, the model may already exist
+    // elsewhere on this PC (HF cache, Downloads, GALILEO_MODEL_PATH...).
+    std::optional<ModelManager::DiscoveredModel> local;
+    if (!modelOk) {
+        for (auto& d : mm.discover())
+            if (!d.standardLocation) { local = d; break; }
+    }
     std::printf("  %-18s %s\n", "",
                 (modelOk ? ("  " + mm.modelPath().string() + " (" +
                             humanSize(mm.installedSize()) + ")")
-                         : std::string("  ->  galileo-setup download-model"))
+                         : local ? ("  found on this PC: " + local->path.string() +
+                                    " (" + local->source + ", " +
+                                    humanSize(local->sizeBytes) + ")")
+                                 : std::string("  ->  galileo-setup download-model"))
                     .c_str());
+    if (!modelOk && local)
+        std::printf("  %-18s %s\n", "",
+                    "  ->  galileo-setup download-model (copies the local file)");
     if (key) {
         std::printf("  %-18s %s\n", "Groq API key:",
                     GroqKeyStore::mask(*key).c_str());
@@ -128,7 +141,24 @@ int cmdDownloadModel(const std::vector<std::string>& args) {
     if (opts.sha256Hex.empty()) opts.sha256Hex = envOr("GALILEO_MODEL_SHA256", "");
 
     ModelManager mm(app_paths::modelsDir());
-    std::printf("Downloading Cohere Transcribe 2 Nano (INT8 ONNX)…\n");
+    // Already on this PC? Copy + verify the local file instead of
+    // downloading hundreds of MB again.
+    bool usingLocal = false;
+    if (opts.url.empty() && !opts.force && !mm.isInstalled()) {
+        for (auto& d : mm.discover()) {
+            if (d.standardLocation) continue;
+            opts.url = "file://" + d.path.string();
+            if (d.path.filename().string() == ModelManager::defaultFileName() &&
+                opts.sha256Hex.empty())
+                opts.sha256Hex = ModelManager::defaultSha256();
+            usingLocal = true;
+            std::printf("Found the speech model already on this PC (%s):\n  %s\n",
+                        d.source.c_str(), d.path.string().c_str());
+            break;
+        }
+    }
+    std::printf(usingLocal ? "Installing Cohere Transcribe 2 Nano (INT8 ONNX) from this PC…\n"
+                           : "Downloading Cohere Transcribe 2 Nano (INT8 ONNX)…\n");
     std::printf("  from : %s\n", opts.url.empty() ? ModelManager::defaultUrl().c_str()
                                                   : opts.url.c_str());
     std::printf("  to   : %s\n", mm.modelPath().string().c_str());

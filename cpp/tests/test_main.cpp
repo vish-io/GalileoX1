@@ -937,6 +937,74 @@ static void testCohereTranscriberErrors() {
     fs::remove(p, ec);
 }
 
+
+static void testModelDiscovery() {
+    namespace fs = std::filesystem;
+    fs::path root = fs::temp_directory_path() / "galileo_test_discovery";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::path home = root / "galileo_home";
+    fs::path profile = root / "profile";
+    fs::path dlDir = profile / "Downloads";
+    fs::path hfDir = profile / ".cache" / "huggingface" / "hub" /
+                     "models--gn64--cohere-transcribe-2-nano-onnx-int8" /
+                     "snapshots" / "rev123";
+    fs::create_directories(dlDir);
+    fs::create_directories(hfDir);
+    const std::string fname = ModelManager::defaultFileName();
+    fs::path dlFile = dlDir / fname;
+    fs::path hfFile = hfDir / fname;
+    { std::ofstream out(dlFile); out << "downloads-copy"; }
+    { std::ofstream out(hfFile); out << "hf-cache-copy"; }
+    // A non-Cohere repo's onnx must NOT be picked up.
+    fs::path otherDir = profile / ".cache" / "huggingface" / "hub" /
+                        "models--someone--other-model" / "snapshots" / "r1";
+    fs::create_directories(otherDir);
+    { std::ofstream out(otherDir / "something-else.onnx"); out << "nope"; }
+
+    // Save + override envs (discovery reads them on every call).
+    struct EnvGuard {
+        const char* name; std::string orig; bool had;
+        EnvGuard(const char* n) : name(n), had(std::getenv(n) != nullptr) {
+            if (had) orig = std::getenv(n);
+        }
+        ~EnvGuard() { if (had) setEnvVar(name, orig.c_str()); else unsetEnvVar(name); }
+    };
+    EnvGuard g1("GALILEO_HOME"), g2("HOME"), g3("USERPROFILE"),
+        g4("GALILEO_MODEL_PATH"), g5("LOCALAPPDATA");
+    setEnvVar("GALILEO_HOME", home.string().c_str());
+    setEnvVar("HOME", profile.string().c_str());
+    setEnvVar("USERPROFILE", profile.string().c_str());
+    unsetEnvVar("LOCALAPPDATA");
+    // Env points at the Downloads copy: dedup must keep exactly one entry.
+    setEnvVar("GALILEO_MODEL_PATH", dlFile.string().c_str());
+
+    ModelManager mm(home / "models");
+    auto found = mm.discover();
+    int dlCount = 0;
+    bool sawHf = false, sawOther = false, sawStandard = false;
+    for (auto& d : found) {
+        if (d.path == dlFile) ++dlCount;
+        if (d.path == hfFile && d.source == "Hugging Face cache") sawHf = true;
+        if (d.path.filename() == "something-else.onnx") sawOther = true;
+        if (d.standardLocation) sawStandard = true;
+    }
+    CHECK(dlCount == 1, "discovery: env/Downloads duplicate deduped to one");
+    CHECK(sawHf, "discovery: Hugging Face cache copy found");
+    CHECK(!sawOther, "discovery: unrelated HF repo ignored");
+    CHECK(!sawStandard, "discovery: standard folder empty -> not listed");
+
+    fs::create_directories(home / "models");
+    { std::ofstream out(home / "models" / fname); out << "installed"; }
+    found = mm.discover();
+    sawStandard = false;
+    for (auto& d : found)
+        if (d.standardLocation && d.path == home / "models" / fname)
+            sawStandard = true;
+    CHECK(sawStandard, "discovery: installed standard copy flagged standard");
+    fs::remove_all(root, ec);
+}
+
 static void testPrewarm() {
     Orchestrator orch;
     UiSnapshot snap = baseSnap();
@@ -980,6 +1048,7 @@ int main() {
     testGroqKeyStore();
     testAppPaths();
     testCohereTranscriberErrors();
+    testModelDiscovery();
     testPrewarm();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

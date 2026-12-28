@@ -7,7 +7,7 @@ Groq model for simple commands (~150–220 ms, one round-trip), and a larger
 Groq planner model only when a command is genuinely multi-step — all sized
 to a **~360–560 ms end-to-end budget** and to Groq's free-tier limits.
 
-> Status: **C++ is the chosen implementation language** (`cpp/`, 59 tests
+> Status: **C++ is the chosen implementation language** (`cpp/`, 165 tests
 > passing, demo narrates rule/planner/stale-id/confirmation paths with
 > timings). The two-tier orchestrator, UI-tree compression, token budgeting
 > and latency reporting are implemented and unit-tested; real UIA/AX
@@ -21,9 +21,16 @@ to a **~360–560 ms end-to-end budget** and to Groq's free-tier limits.
 **C++ (chosen implementation language — see `docs/BENCHMARKS.md`):**
 
 ```sh
-make -C cpp test   # 59 tests: rules, planner loop, stale-id recovery, guards…
+make -C cpp test   # 165 tests: rules, planner loop, stale-id recovery, guards…
 make -C cpp demo   # narrated scenarios with per-stage timings
 ```
+
+**First-run setup (Windows):** grab the zip from `downloads/` in this
+repo and double-click **`GalileoX1-Setup.exe`** — a 3-step wizard
+(speech model → Groq key → done) that finds a speech model already on
+your PC instead of re-downloading it. Command-line equivalent:
+`galileo-setup download-model` + `galileo-setup add-key`.
+See [docs/SETUP.md](docs/SETUP.md).
 
 **Rust skeleton (original M1):**
 

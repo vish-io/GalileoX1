@@ -5,6 +5,7 @@
 // documented fallback behind the same surface. Interrupt/none of the
 // orchestrator depends on which model is behind it.
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -42,7 +43,14 @@ public:
                            uint32_t /*r*/) override {
         ++calls_;
         std::error_code ec;
-        if (!std::filesystem::exists(modelPath_, ec)) {
+        // GALILEO_MODEL_PATH may point at a model already on this PC.
+        std::filesystem::path effective = modelPath_;
+        if (!std::filesystem::exists(effective, ec)) {
+            if (const char* env = std::getenv("GALILEO_MODEL_PATH");
+                env && *env && std::filesystem::exists(env, ec))
+                effective = env;
+        }
+        if (!std::filesystem::exists(effective, ec)) {
             throw std::runtime_error(
                 "Cohere Transcribe 2 Nano model not found at " +
                 modelPath_.string() +
@@ -53,7 +61,7 @@ public:
             "ONNX inference for Cohere Transcribe 2 Nano is not wired yet (M4)");
 #else
         throw std::runtime_error(
-            "model found at " + modelPath_.string() +
+            "model found at " + effective.string() +
             ", but this build was compiled without ONNX Runtime "
             "(GALILEO_HAVE_ONNX). Rebuild with ONNX Runtime, or use "
             "StubTranscriber for development.");

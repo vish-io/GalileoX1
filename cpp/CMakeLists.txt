@@ -43,3 +43,8 @@ add_executable(galileo-demo apps/demo.cpp)
 target_link_libraries(galileo-demo PRIVATE galileo)
 add_executable(galileo-setup apps/setup.cpp)
 target_link_libraries(galileo-setup PRIVATE galileo)
+
+if(WIN32)
+  add_executable(GalileoX1-Setup WIN32 apps/setup_gui.cpp)
+  target_link_libraries(GalileoX1-Setup PRIVATE galileo comctl32 shell32 comdlg32 gdi32)
+endif()

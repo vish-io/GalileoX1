@@ -28,10 +28,13 @@ ifneq ($(wildcard /usr/include/curl/curl.h),)
 endif
 
 BUILD := build
+ifeq ($(PLATFORM),Windows_NT)
+GUI_EXE := $(BUILD)/GalileoX1-Setup.exe
+endif
 LIB_OBJ := $(LIB_SRC:src/%.cpp=$(BUILD)/%.o)
 HEADERS := $(wildcard include/galileo/*.hpp)
 
-all: $(BUILD)/galileo-tests $(BUILD)/galileo-demo $(BUILD)/galileo-setup
+all: $(BUILD)/galileo-tests $(BUILD)/galileo-demo $(BUILD)/galileo-setup $(GUI_EXE)
 
 $(BUILD)/%.o: src/%.cpp $(HEADERS)
 	@mkdir -p $(BUILD)
@@ -46,6 +49,9 @@ $(BUILD)/galileo-demo: apps/demo.cpp $(LIB_OBJ) $(HEADERS)
 $(BUILD)/galileo-setup: apps/setup.cpp $(LIB_OBJ) $(HEADERS)
 	$(CXX) $(CXXFLAGS) apps/setup.cpp $(LIB_OBJ) -o $@ $(LDLIBS)
 	cp $@ $(BUILD)/galileo
+
+$(BUILD)/GalileoX1-Setup.exe: apps/setup_gui.cpp $(LIB_OBJ) $(HEADERS)
+	$(CXX) $(CXXFLAGS) -mwindows apps/setup_gui.cpp $(LIB_OBJ) -o $@ $(LDLIBS) -lcomctl32 -lshell32 -lcomdlg32 -lgdi32
 
 test: $(BUILD)/galileo-tests
 	./$(BUILD)/galileo-tests

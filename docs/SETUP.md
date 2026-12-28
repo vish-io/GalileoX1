@@ -8,11 +8,34 @@ GalileoX1 needs exactly two things before it can hear and think:
 Everything is driven by one small tool: `galileo-setup`
 (also built as `galileo`; same commands).
 
-## Setup 1 — download the speech model
+## Graphical setup (Windows) — 3 steps, no commands
+
+Double-click **`GalileoX1-Setup.exe`** (in the Windows zip) and follow
+the wizard:
+
+1. **Speech model** — the wizard checks this PC automatically. If the
+   model already exists anywhere standard (GalileoX1 folder, Hugging
+   Face cache, Downloads, or `GALILEO_MODEL_PATH`), it says so and
+   offers **“Use found model”** — it verifies the checksum and installs
+   a local copy, no download. Otherwise click **“Download model”**
+   (progress bar; SHA-256 verified before installing). **“Choose
+   file…”** accepts a model file anywhere on disk.
+2. **Groq API key** — click *Get a free key*, paste your key, then
+   *Test & save key*. It is verified live against Groq and stored
+   owner-only on this PC.
+3. **Summary** — plain-language checklist; Finish when everything
+   shows ✓. You can also launch the demo from here.
+
+The wizard is Windows-only for now (macOS users: use the CLI steps
+below — same actions). Everything after this section applies to the
+`galileo-setup` command-line tool, which power users may prefer.
+
 
 ```bash
 galileo-setup download-model
 ```
+
+## Setup 1 — download the speech model (command line)
 
 This downloads the INT8 ONNX export of CohereLabs' **Cohere Transcribe 2
 Nano** (450M parameters, Apache-2.0; community conversion

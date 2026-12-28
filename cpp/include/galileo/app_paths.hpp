@@ -36,5 +36,33 @@ inline std::filesystem::path learnedRulesPath() {
     return galileoHome() / "learned_rules.json";
 }
 
+// Single source of truth for the model file name (ModelManager and the
+// setup flows both use it).
+inline const char* defaultModelFileName() {
+    return "cohere-transcribe-2-nano.int8.onnx";
+}
+
+inline std::filesystem::path userProfileDir() {
+#if defined(_WIN32)
+    if (const char* p = std::getenv("USERPROFILE"); p && *p)
+        return std::filesystem::path(p);
+#endif
+    if (const char* h = std::getenv("HOME"); h && *h)
+        return std::filesystem::path(h);
+    return std::filesystem::path(".");
+}
+
+inline std::filesystem::path localAppDataDir() {
+#if defined(_WIN32)
+    if (const char* p = std::getenv("LOCALAPPDATA"); p && *p)
+        return std::filesystem::path(p);
+#endif
+    return std::filesystem::path();
+}
+
+inline std::filesystem::path downloadsDir() {
+    return userProfileDir() / "Downloads";
+}
+
 }  // namespace app_paths
 }  // namespace galileo

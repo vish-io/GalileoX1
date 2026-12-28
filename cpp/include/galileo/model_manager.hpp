@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace galileo {
 
@@ -53,6 +54,20 @@ public:
 
     DownloadResult download(const DownloadOptions& opts,
                             ProgressFn progress = nullptr);
+
+    // A model file found somewhere on this PC.
+    struct DiscoveredModel {
+        std::filesystem::path path;
+        uint64_t sizeBytes = 0;
+        std::string source;  // "Installed", "Hugging Face cache", ...
+        bool standardLocation = false;  // true when path == modelPath()
+    };
+    // Search this PC for an existing copy of the speech model:
+    // GALILEO_MODEL_PATH, the standard install folder, the Hugging Face
+    // cache (~/.cache/huggingface/hub/... snapshots), the Downloads
+    // folder, a legacy AppData location, and next to the executable.
+    // Existence only — verify checksums on demand (hashing is slow).
+    std::vector<DiscoveredModel> discover() const;
 
     static const std::string& defaultFileName();
     static const std::string& defaultUrl();

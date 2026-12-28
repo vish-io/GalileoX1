@@ -1,8 +1,15 @@
 #include "galileo/model_manager.hpp"
+#include "galileo/app_paths.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <fstream>
+#if defined(__linux__)
+#include <limits.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 #ifdef GALILEO_HAVE_CURL
 #include <curl/curl.h>
@@ -31,7 +38,7 @@ int xferCb(void* userdata, curl_off_t dltotal, curl_off_t dlnow,
 // Windows fallback transport: WinHTTP (built into Windows) used when the
 // build has no libcurl, so galileo-setup.exe can download the model and
 // resume .part files exactly like the curl path.
-#if defined(_WIN32) && !defined(GALILEO_HAVE_CURL)
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -39,16 +46,18 @@ int xferCb(void* userdata, curl_off_t dltotal, curl_off_t dlnow,
 #define NOMINMAX
 #endif
 #include <windows.h>
+#if !defined(GALILEO_HAVE_CURL)
 #include <winhttp.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "winhttp.lib")
+#endif
 #endif
 #endif
 
 namespace galileo {
 
 const std::string& ModelManager::defaultFileName() {
-    static const std::string kName = "cohere-transcribe-2-nano.int8.onnx";
+    static const std::string kName = app_paths::defaultModelFileName();
     return kName;
 }
 const std::string& ModelManager::defaultUrl() {
@@ -496,6 +505,88 @@ ModelManager::DownloadResult ModelManager::download(const DownloadOptions& opts,
     }
     res.ok = true;
     return res;
+}
+
+namespace {
+std::filesystem::path exeDirectory() {
+#if defined(_WIN32)
+    char buf[MAX_PATH];
+    DWORD n = ::GetModuleFileNameA(nullptr, buf, (DWORD)sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) return {};
+    return std::filesystem::path(buf).parent_path();
+#elif defined(__linux__)
+    char buf[PATH_MAX];
+    ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return {};
+    buf[n] = '\0';
+    return std::filesystem::path(buf).parent_path();
+#elif defined(__APPLE__)
+    char buf[PATH_MAX];
+    uint32_t size = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &size) != 0) return {};
+    return std::filesystem::path(buf).parent_path();
+#else
+    return {};
+#endif
+}
+}  // namespace
+
+std::vector<ModelManager::DiscoveredModel> ModelManager::discover() const {
+    namespace fs = std::filesystem;
+    std::vector<DiscoveredModel> out;
+    std::vector<std::string> seen;
+    auto add = [&](const fs::path& p, const char* source, bool standard) {
+        std::error_code ec;
+        if (p.empty() || !fs::is_regular_file(p, ec)) return;
+        fs::path canon = fs::weakly_canonical(p, ec);
+        std::string key = ec ? p.string() : canon.string();
+        for (const auto& k : seen)
+            if (k == key) return;
+        seen.push_back(key);
+        DiscoveredModel d;
+        d.path = p;
+        d.source = source;
+        d.standardLocation = standard;
+        auto sz = fs::file_size(p, ec);
+        d.sizeBytes = ec ? 0 : (uint64_t)sz;
+        out.push_back(std::move(d));
+    };
+
+    if (const char* env = std::getenv("GALILEO_MODEL_PATH"); env && *env)
+        add(fs::path(env), "GALILEO_MODEL_PATH", false);
+    add(modelPath(), "Installed (GalileoX1 folder)", true);
+
+    // Hugging Face cache: hub/models--<org>--<repo>/snapshots/<rev>/*.onnx
+    const fs::path profile = app_paths::userProfileDir();
+    const fs::path hub = profile / ".cache" / "huggingface" / "hub";
+    std::error_code ec;
+    for (const auto& repo : fs::directory_iterator(hub, ec)) {
+        const std::string name = repo.path().filename().string();
+        if (name.rfind("models--", 0) != 0) continue;
+        if (name.find("cohere") == std::string::npos &&
+            name.find("Cohere") == std::string::npos)
+            continue;
+        const fs::path snapshots = repo.path() / "snapshots";
+        for (const auto& snap : fs::directory_iterator(snapshots, ec)) {
+            if (!snap.is_directory(ec)) continue;
+            for (const auto& f : fs::directory_iterator(snap.path(), ec)) {
+                if (f.path().extension() == ".onnx")
+                    add(f.path(), "Hugging Face cache", false);
+            }
+        }
+    }
+
+    add(app_paths::downloadsDir() / fileName_, "Downloads folder", false);
+    const fs::path lad = app_paths::localAppDataDir();
+    if (!lad.empty())
+        add(lad / "GalileoX1" / "models" / fileName_, "AppData model folder",
+            false);
+    const fs::path exe = exeDirectory();
+    if (!exe.empty()) {
+        add(exe / fileName_, "Program folder", false);
+        add(exe / "models" / fileName_, "Program folder", false);
+    }
+    return out;
 }
 
 }  // namespace galileo
