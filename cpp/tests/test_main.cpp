@@ -1,16 +1,22 @@
 // GalileoX1 C++ test suite — no framework, deterministic, no network/mic.
 // Exit code 0 iff every check passes.
+#include "galileo/app_paths.hpp"
 #include "galileo/audio.hpp"
 #include "galileo/brain.hpp"
 #include "galileo/compressor.hpp"
 #include "galileo/json.hpp"
 #include "galileo/groq_brain.hpp"
+#include "galileo/groq_key.hpp"
 #include "galileo/memory_os.hpp"
+#include "galileo/model_manager.hpp"
 #include "galileo/orchestrator.hpp"
+#include "galileo/sha256.hpp"
 #include "galileo/token_bucket.hpp"
 #include "galileo/transcriber.hpp"
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <thread>
 
 using namespace galileo;
@@ -792,6 +798,145 @@ static void testRuleExpansion() {
     }
 }
 
+
+static void setEnvVar(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+static void unsetEnvVar(const char* name) {
+#if defined(_WIN32)
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
+static void testSha256() {
+    CHECK(sha256HexOf("") ==
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256 empty vector");
+    CHECK(sha256HexOf("abc") ==
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "sha256 abc vector");
+    CHECK(sha256HexOf("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+              "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+          "sha256 56-byte FIPS vector (padding edge)");
+}
+
+static void testModelDownload() {
+    namespace fs = std::filesystem;
+    fs::path base = fs::temp_directory_path() / "galileo_test_models";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base / "src");
+    std::string content = "fake-onnx-bytes-for-setup-test\x00\x01\x02 more";
+    fs::path src = base / "src" / "model.onnx";
+    { std::ofstream out(src, std::ios::binary); out << content; }
+    std::string expected = sha256HexOf(content);
+
+    ModelManager mm(base / "models");  // not created yet on purpose
+    ModelManager::DownloadOptions opts;
+    opts.url = "file://" + src.string();
+    opts.sha256Hex = expected;
+    int progressCalls = 0;
+    auto res = mm.download(opts, [&](double, uint64_t, uint64_t) { ++progressCalls; });
+    CHECK(res.ok && res.verified, "model download: installs via file://");
+    CHECK(mm.isInstalled() && mm.isVerified(expected), "model download: verified installed");
+    CHECK(mm.installedSize() == content.size(), "model download: size matches");
+    CHECK(progressCalls >= 1, "model download: progress reported");
+    { std::ifstream in(mm.modelPath(), std::ios::binary);
+      std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      CHECK(got == content, "model download: installed bytes identical"); }
+
+    auto res2 = mm.download(opts);
+    CHECK(res2.ok && res2.alreadyInstalled, "model download: second run skips existing");
+
+    ModelManager mm2(base / "models2");
+    ModelManager::DownloadOptions bad = opts;
+    bad.sha256Hex = std::string(64, '0');
+    auto res3 = mm2.download(bad);
+    CHECK(!res3.ok && !mm2.isInstalled(), "model download: checksum mismatch rejected");
+    CHECK(!fs::exists(mm2.modelPath().string() + ".part"),
+          "model download: corrupt download cleaned up");
+    fs::remove_all(base, ec);
+}
+
+static void testGroqKeyStore() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "galileo_test_key";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    GroqKeyStore store(dir / "groq.key");
+    CHECK(!store.load().has_value(), "keystore: empty initially");
+    std::string err;
+    CHECK(!store.save("not-a-key", err) && !err.empty(), "keystore: bad format rejected");
+    const std::string key = "gsk_test1234567890abcdefghijXYZ";
+    CHECK(store.save(key, err), "keystore: valid key saves (creates dirs)");
+    CHECK(store.load() && *store.load() == key, "keystore: load roundtrip");
+    std::string masked = GroqKeyStore::mask(key);
+    CHECK(masked.find(key) == std::string::npos && masked.find("jXYZ") != std::string::npos,
+          "keystore: mask shows only last 4");
+#ifndef _WIN32
+    auto perms = fs::status(store.filePath()).permissions();
+    CHECK((perms & fs::perms::owner_read) != fs::perms::none &&
+              (perms & fs::perms::owner_write) != fs::perms::none &&
+              (perms & fs::perms::group_all) == fs::perms::none &&
+              (perms & fs::perms::others_all) == fs::perms::none,
+          "keystore: file is owner-only (0600)");
+#endif
+    // Env wins over file; empty env falls back to file.
+    const char* orig = std::getenv("GROQ_API_KEY");
+    std::string origCopy = orig ? orig : "";
+    setEnvVar("GROQ_API_KEY", "gsk_env override key 1234567890");
+    auto resolved = resolveGroqApiKey(store);
+    CHECK(resolved && *resolved == "gsk_env override key 1234567890", "keystore: env wins");
+    setEnvVar("GROQ_API_KEY", "");
+    resolved = resolveGroqApiKey(store);
+    CHECK(resolved && *resolved == key, "keystore: empty env falls back to file");
+    if (!origCopy.empty()) setEnvVar("GROQ_API_KEY", origCopy.c_str());
+    else unsetEnvVar("GROQ_API_KEY");
+
+    CHECK(store.remove() && !store.exists() && !store.load(), "keystore: remove works");
+    fs::remove_all(dir, ec);
+}
+
+static void testAppPaths() {
+    const char* orig = std::getenv("GALILEO_HOME");
+    std::string origCopy = orig ? orig : "";
+    std::filesystem::path fake =
+        std::filesystem::temp_directory_path() / "galileo_home_override";
+    setEnvVar("GALILEO_HOME", fake.string().c_str());
+    auto home = app_paths::galileoHome();
+    CHECK(home == fake, "paths: GALILEO_HOME override wins");
+    CHECK(app_paths::modelsDir() == fake / "models", "paths: models dir under home");
+    CHECK(app_paths::groqKeyPath() == fake / "groq.key", "paths: key file under home");
+    if (!origCopy.empty()) setEnvVar("GALILEO_HOME", origCopy.c_str());
+    else unsetEnvVar("GALILEO_HOME");
+}
+
+static void testCohereTranscriberErrors() {
+    namespace fs = std::filesystem;
+    fs::path p = fs::temp_directory_path() / "galileo_no_such_model.onnx";
+    std::error_code ec;
+    fs::remove(p, ec);
+    CohereNanoTranscriber t(p);
+    float dummy[4] = {};
+    std::string msg;
+    bool threw = false;
+    try { t.transcribe(dummy, 4, 16000); } catch (const std::exception& e) { threw = true; msg = e.what(); }
+    CHECK(threw && msg.find("download-model") != std::string::npos,
+          "cohere: missing model points at setup command");
+    { std::ofstream out(p); out << "x"; }
+    msg.clear(); threw = false;
+    try { t.transcribe(dummy, 4, 16000); } catch (const std::exception& e) { threw = true; msg = e.what(); }
+    CHECK(threw && msg.find("ONNX") != std::string::npos,
+          "cohere: present model without ONNX build explains itself");
+    fs::remove(p, ec);
+}
+
 static void testPrewarm() {
     Orchestrator orch;
     UiSnapshot snap = baseSnap();
@@ -830,6 +975,11 @@ int main() {
     testBatchActions();
     testNegativeMemo();
     testRuleExpansion();
+    testSha256();
+    testModelDownload();
+    testGroqKeyStore();
+    testAppPaths();
+    testCohereTranscriberErrors();
     testPrewarm();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

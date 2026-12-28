@@ -25,7 +25,8 @@ endif()
 
 add_library(galileo
   src/json.cpp src/compressor.cpp src/rule_engine.cpp src/brain_stub.cpp
-  src/groq_brain.cpp src/audio.cpp src/learned_rules.cpp src/orchestrator.cpp ${PLATFORM_SRC})
+  src/groq_brain.cpp src/audio.cpp src/learned_rules.cpp src/orchestrator.cpp
+  src/sha256.cpp src/model_manager.cpp src/groq_key.cpp ${PLATFORM_SRC})
 target_include_directories(galileo PUBLIC include)
 if(CURL_FOUND)
   target_link_libraries(galileo PUBLIC CURL::libcurl)
@@ -37,3 +38,5 @@ add_executable(galileo-tests tests/test_main.cpp)
 target_link_libraries(galileo-tests PRIVATE galileo)
 add_executable(galileo-demo apps/demo.cpp)
 target_link_libraries(galileo-demo PRIVATE galileo)
+add_executable(galileo-setup apps/setup.cpp)
+target_link_libraries(galileo-setup PRIVATE galileo)
