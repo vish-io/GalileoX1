@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # NOTE: fmt/clippy gates get enabled once the first CI run proves the
+      # skeleton green (hand-written here, no local toolchain in the
+      # authoring sandbox). Deliberately not -D warnings yet.
+      - name: Test
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --release -p galileo-app
+      - name: Demo smoke test
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo run -q -p galileo-app -- --demo

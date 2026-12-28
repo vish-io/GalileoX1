@@ -1,0 +1,14 @@
+[package]
+name = "galileo-stt"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+galileo-core = { path = "../galileo-core" }
+async-trait.workspace = true
+anyhow.workspace = true
+
+# Planned (M4): ort with directml (Windows) / coreml (macOS) execution providers.
+[features]
+ort-stt = []

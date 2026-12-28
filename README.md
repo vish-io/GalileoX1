@@ -1,1 +1,40 @@
 # GalileoX1
+
+A fast voice-controlled desktop agent for **Windows and macOS**, written in
+Rust on the [two-tier hybrid architecture in `docs/PLAN.md`](docs/PLAN.md):
+local Silero VAD + Cohere Transcribe 2 Nano (ONNX) for transcribing, a fast
+Groq model for simple commands (~150–220 ms, one round-trip), and a larger
+Groq planner model only when a command is genuinely multi-step — all sized
+to a **~360–560 ms end-to-end budget** and to Groq's free-tier limits.
+
+> Status: architecture + workspace skeleton (Milestone 1). The two-tier
+> orchestrator, UI-tree compression, token budgeting and latency reporting
+> are implemented and unit-tested; real UIA/AX driving, mic capture and the
+> ONNX models land in Milestones 2–4. See the plan for the honest state of
+> every piece.
+
+## Quick start
+
+```sh
+cargo test --workspace          # logic tests (mock brain/OS, run anywhere)
+cargo run -p galileo-app -- --demo           # full loop, stub brain/OS
+cargo run -p galileo-app -- --demo delegate  # fast router → planner path
+```
+
+No microphone, API key or desktop is needed for the demo: it wires a stub
+transcriber, a scripted brain and an in-memory OS agent through the real
+orchestrator and prints per-stage timings.
+
+## Layout
+
+| Crate | Role |
+|---|---|
+| `galileo-core` | Shared types, `Brain`/`OsAgent`/`Transcriber` traits, two-tier orchestrator, tree compression, latency reports |
+| `galileo-brain` | Groq REST client (JSON mode, pooled TLS) + `MockBrain` |
+| `galileo-audio` | VAD seam — energy VAD now, Silero ONNX in M4; `cpal` capture in M4 |
+| `galileo-stt` | STT seam — stub now, Cohere Transcribe 2 Nano ONNX in M4 |
+| `galileo-os` | `OsAgent` per OS: Windows UIA/`SendInput` (M2), macOS AX/`CGEvent` (M3), in-memory fixture |
+| `galileo-app` | Binary wiring it together; tray/Tauri shell in M6 |
+
+Windows ⇄ macOS API mapping, the 500 ms latency budget, free-tier survival
+strategy, safety model and milestone plan: **[`docs/PLAN.md`](docs/PLAN.md)**.

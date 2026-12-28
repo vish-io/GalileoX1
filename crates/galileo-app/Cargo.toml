@@ -1,0 +1,19 @@
+[package]
+name = "galileo-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "galileo"
+path = "src/main.rs"
+
+[dependencies]
+galileo-core = { path = "../galileo-core" }
+galileo-brain = { path = "../galileo-brain" }
+galileo-audio = { path = "../galileo-audio" }
+galileo-stt = { path = "../galileo-stt" }
+galileo-os = { path = "../galileo-os" }
+serde_json.workspace = true
+anyhow.workspace = true
+tokio.workspace = true

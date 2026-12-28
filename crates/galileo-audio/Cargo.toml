@@ -1,0 +1,14 @@
+[package]
+name = "galileo-audio"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+
+# Planned (M4): cpal for capture, ort (Silero ONNX) for VAD.
+# Kept feature-gated so the skeleton builds everywhere without audio/ONNX deps.
+[features]
+cpal-capture = []
+silero-onnx = []
