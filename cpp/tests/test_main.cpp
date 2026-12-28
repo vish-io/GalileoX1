@@ -284,7 +284,8 @@ static void testGuards() {
     }
     {   // tiny TPM: abort before ever calling the brain
         Config cfg;
-        cfg.tokensPerMinute = 1;
+        cfg.fastTpmPerMinute = 1;
+        cfg.plannerTpmPerMinute = 1;
         Orchestrator orch(cfg);
         MemoryOsAgent os(baseSnap());
         MockBrain brain({Action::done("should not be reached")});
@@ -334,6 +335,168 @@ static void testAudioAndStt() {
     CHECK(stt.transcribe(dummy, 4, 16000) == "click submit", "stub transcriber");
 }
 
+struct ThrowBrain : IBrain {
+    explicit ThrowBrain(std::string m) : msg(std::move(m)) {}
+    std::string msg;
+    int calls = 0;
+    Action nextAction(const BrainRequest&) override {
+        ++calls;
+        throw std::runtime_error(msg);
+    }
+    int callCount() const override { return calls; }
+};
+
+struct RateLimitOnceBrain : IBrain {
+    explicit RateLimitOnceBrain(std::string m) : msg(std::move(m)) {}
+    std::string msg;
+    int calls = 0;
+    Action nextAction(const BrainRequest&) override {
+        if (++calls == 1) throw std::runtime_error(msg);
+        return Action::done("after wait");
+    }
+    int callCount() const override { return calls; }
+};
+
+static void testRateLimitHelpers() {
+    CHECK(parseRetryAfterSec("groq HTTP 429 retry-after: 7s") == 7, "parse retry-after");
+    CHECK(parseRetryAfterSec("no header here") == -1, "retry-after absent -> -1");
+    CHECK(parseRetryAfterSec("Retry-After:  42") == 42, "retry-after case/space tolerant");
+    CHECK(rateLimitBackoffMs(0, 3) == 3000, "backoff honours Retry-After");
+    uint64_t b0 = rateLimitBackoffMs(0, -1), b2 = rateLimitBackoffMs(2, -1);
+    CHECK(b0 >= 250 && b0 < 500 && b2 >= 1000, "exponential backoff grows");
+    CHECK(rateLimitBackoffMs(9, -1) <= 2000, "backoff capped at 2s");
+    TokenBucket tb(100, 60000, 0);
+    CHECK(tb.msUntilAvailable(100, 0) == 0, "msUntilAvailable now");
+    CHECK(tb.msUntilAvailable(150, 0) == -1, "msUntilAvailable impossible > capacity");
+    tb.tryAcquire(100, 0);
+    int64_t w = tb.msUntilAvailable(50, 0);
+    CHECK(w > 0 && w <= 100, "msUntilAvailable estimates refill (50tok @1/ms ~= 50ms)");
+}
+
+static void testLadder() {
+    ThrowBrain a{"groq HTTP 429 retry-after: 30s"};
+    MockBrain b({Action::done("via fallback")});
+    LadderBrain ladder({&a, &b});
+    BrainRequest req;
+    Action out = ladder.nextAction(req);
+    CHECK(out.type == ActionType::Done, "ladder falls through on 429");
+    CHECK(a.calls == 1 && b.callCount() == 1 && ladder.callCount() == 2,
+          "ladder attempts counted");
+    // Planner request with empty planner chain uses the fast chain.
+    BrainRequest preq;
+    preq.usePlanner = true;
+    ThrowBrain c{"boom"};
+    MockBrain d({Action::click(1)});
+    LadderBrain l2({&c, &d});
+    CHECK(l2.nextAction(preq).type == ActionType::Click,
+          "planner falls back to fast chain when planner chain empty");
+}
+
+static void testDecisionCache() {
+    Orchestrator orch;
+    MemoryOsAgent os(baseSnap());
+    MockBrain brain({Action::click(3), Action::done("one"), Action::done("two")});
+    auto r1 = orch.run("frobnicate the widget", brain, os);
+    CHECK(r1.completed && r1.brainCalls == 2, "cache: first run pays 2 brain calls");
+    auto r2 = orch.run("frobnicate the widget", brain, os);
+    CHECK(r2.completed && r2.brainCalls == 1,
+          "cache: identical repeat reuses verified click, brain only for done");
+    CHECK(notesContain(r2, "decision cache hit"), "cache hit noted");
+    int clicks = 0;
+    for (auto& c : os.calls()) if (c == "click#3") clicks++;
+    CHECK(clicks == 2, "cache: click executed on both runs");
+}
+
+static void testMidPlanRules() {
+    Orchestrator orch;
+    UiSnapshot s = baseSnap();
+    s.nodes.push_back(node(7, "button", "Submit form"));  // ambiguous at step 0
+    MemoryOsAgent os(s);
+    os.setHook([](MemoryOsAgent& m, const std::string& rec) {
+        if (rec.rfind("open_url", 0) == 0) m.setSnapshot(baseSnap());  // now unique
+    });
+    MockBrain brain({Action::openUrl("https://billing.example"), Action::done("submitted")});
+    auto rep = orch.run("click submit", brain, os);
+    CHECK(rep.completed, "mid-plan rule completes task");
+    CHECK(brain.callCount() == 2, "mid-plan rule saved the click brain call");
+    CHECK(notesContain(rep, "mid-plan local rule"), "mid-plan rule noted");
+    CHECK(callsContain(os, "click#3"), "mid-plan rule clicked unique Submit");
+}
+
+static void testRetryAfterWaits() {
+    {   // 429 + Retry-After: 2 within max wait -> sleeper(2000) then success
+        Config cfg;
+        cfg.useRuleEngine = false;
+        Orchestrator orch(cfg);
+        std::vector<uint64_t> sleeps;
+        orch.setSleeper([&](uint64_t ms) { sleeps.push_back(ms); });
+        MemoryOsAgent os(baseSnap());
+        RateLimitOnceBrain brain{"groq HTTP 429 retry-after: 2s"};
+        auto rep = orch.run("frobnicate widget", brain, os);
+        CHECK(rep.completed && brain.callCount() == 2, "retry-after: recovered after wait");
+        CHECK(sleeps.size() == 1 && sleeps[0] == 2000, "retry-after: slept exactly 2000ms");
+    }
+    {   // Retry-After beyond max wait -> abort, no sleep, no hang
+        Config cfg;
+        cfg.useRuleEngine = false;
+        cfg.maxRateLimitWaitMs = 3000;
+        Orchestrator orch(cfg);
+        std::vector<uint64_t> sleeps;
+        orch.setSleeper([&](uint64_t ms) { sleeps.push_back(ms); });
+        MemoryOsAgent os(baseSnap());
+        ThrowBrain brain{"groq HTTP 429 retry-after: 60s"};
+        auto rep = orch.run("frobnicate widget", brain, os);
+        CHECK(!rep.completed && sleeps.empty(), "retry-after too long: abort without waiting");
+        CHECK(notesContain(rep, "rate limited"), "retry-after abort explained");
+    }
+}
+
+static void testDailyBudget() {
+    Config cfg;
+    cfg.useRuleEngine = false;
+    cfg.requestsPerDay = 1;
+    Orchestrator orch(cfg);
+    MemoryOsAgent os(baseSnap());
+    MockBrain brain({Action::done("one"), Action::done("two")});
+    auto r1 = orch.run("frobnicate widget", brain, os);
+    CHECK(r1.completed, "daily: first run within RPD");
+    auto r2 = orch.run("frobnicate widget", brain, os);
+    CHECK(!r2.completed && r2.brainCalls == 0, "daily: second run blocked before brain");
+    CHECK(notesContain(r2, "daily request budget"), "daily block explained");
+}
+
+static void testExtraRules() {
+    Orchestrator orch;
+    {
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({});
+        auto rep = orch.run("go back", brain, os);
+        CHECK(rep.completed && callsContain(os, "shortcut:alt+left"), "rule: go back");
+    }
+    {
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({});
+        auto rep = orch.run("scroll page down", brain, os);
+        CHECK(rep.completed && callsContain(os, "scroll:down:10"), "rule: page down scroll");
+    }
+    {
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({});
+        auto rep = orch.run("reload the page", brain, os);
+        CHECK(rep.completed && callsContain(os, "shortcut:f5"), "rule: reload");
+    }
+    {
+        MemoryOsAgent os(baseSnap());
+        MockBrain brain({});
+        auto rep = orch.run("undo that", brain, os);
+#if defined(__APPLE__)
+        CHECK(rep.completed && callsContain(os, "shortcut:cmd+z"), "rule: undo (mac mod)");
+#else
+        CHECK(rep.completed && callsContain(os, "shortcut:ctrl+z"), "rule: undo (non-mac mod)");
+#endif
+    }
+}
+
 static void testPrewarm() {
     Orchestrator orch;
     UiSnapshot snap = baseSnap();
@@ -355,6 +518,13 @@ int main() {
     testVerifyFailure();
     testGuards();
     testAudioAndStt();
+    testRateLimitHelpers();
+    testLadder();
+    testDecisionCache();
+    testMidPlanRules();
+    testRetryAfterWaits();
+    testDailyBudget();
+    testExtraRules();
     testPrewarm();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

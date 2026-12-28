@@ -3,7 +3,9 @@
 #include "galileo/rule_engine.hpp"
 #include "galileo/token_bucket.hpp"
 #include <chrono>
+#include <cstdio>
 #include <set>
+#include <thread>
 #include <unordered_set>
 
 namespace galileo {
@@ -63,6 +65,38 @@ bool Orchestrator::verifyEffect(IOsAgent& os, const Action& a,
     return true;
 }
 
+bool Orchestrator::consumeDailyBudget(RunReport& rep) {
+    if (cfg_.requestsPerDay <= 0) return true;
+    int64_t day = nowMs() / 86400000LL;  // UTC day index
+    if (day != dailyDay_) {
+        dailyDay_ = day;
+        dailyUsed_ = 0;
+    }
+    if (dailyUsed_ >= cfg_.requestsPerDay) {
+        rep.notes.push_back(
+            "daily request budget exhausted (RPD); aborting before brain call");
+        return false;
+    }
+    dailyUsed_++;
+    return true;
+}
+
+std::string Orchestrator::decisionKey(const std::string& transcript,
+                                      const std::string& screen,
+                                      const std::vector<Action>& history) const {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](unsigned char c) { h ^= c; h *= 1099511628211ull; };
+    for (unsigned char c : toLowerCopy(transcript)) mix(c);
+    mix(0xff);
+    for (unsigned char c : screen) mix(c);
+    mix(0xfe);
+    for (const Action& a : history)
+        for (unsigned char c : actionToJson(a)) mix(c);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
+    return buf;
+}
+
 RunReport Orchestrator::run(const std::string& transcript, IBrain& brain,
                             IOsAgent& os, const ConfirmFn& confirm) {
     RunReport rep;
@@ -118,10 +152,24 @@ RunReport Orchestrator::run(const std::string& transcript, IBrain& brain,
     }
 
     // ---- Stages 1..N: fast brain -> (delegate) -> planner loop ----
-    TokenBucket bucket(cfg_.tokensPerMinute, cfg_.tokensPerMinute, nowMs());
+    if (!bucketsInit_) {
+        fastTpm_ = TokenBucket(cfg_.fastTpmPerMinute, cfg_.fastTpmPerMinute, nowMs());
+        plannerTpm_ =
+            TokenBucket(cfg_.plannerTpmPerMinute, cfg_.plannerTpmPerMinute, nowMs());
+        fastRpm_ = TokenBucket(cfg_.fastRequestsPerMinute,
+                               cfg_.fastRequestsPerMinute, nowMs());
+        plannerRpm_ = TokenBucket(cfg_.plannerRequestsPerMinute,
+                                  cfg_.plannerRequestsPerMinute, nowMs());
+        bucketsInit_ = true;
+    }
+    auto sleepFor = [&](uint64_t ms) {
+        if (sleeper_) sleeper_(ms);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    };
     std::vector<Action> history;
     bool planner = false;
     std::unordered_set<std::string> seen;
+    std::unordered_set<std::string> ruleFired;  // mid-plan rules fire once per run
     int repeatSightings = 0;
 
     for (int step = 0; step < cfg_.maxSteps; step++) {
@@ -132,53 +180,138 @@ RunReport Orchestrator::run(const std::string& transcript, IBrain& brain,
         if (step > 0) snap = os.snapshot();
         rep.steps = step + 1;
 
+        // Rules re-check on the fresh observation (steps > 0): after a
+        // navigation/macro step, the next UI action is often locally
+        // decidable — one less brain call, same conservative matching.
+        if (step > 0 && cfg_.useRuleEngine) {
+            auto tr = Clock::now();
+            RuleEngine engine2;
+            auto rr2 = engine2.tryRule(transcript, snap);
+            rep.timings.push_back({"rules_step", msSince(tr)});
+            if (rr2.matched && ruleFired.count(actionToJson(rr2.action))) {
+                rep.notes.push_back(
+                    "mid-plan rule already fired this run; using brain");
+                rr2.matched = false;
+            }
+            if (rr2.matched && rr2.action.type != ActionType::Shell &&
+                !blocked(rr2.action, snap)) {
+                ruleFired.insert(actionToJson(rr2.action));
+                auto te = Clock::now();
+                ExecResult er = execute(os, rr2.action);
+                rep.timings.push_back({"os_execute", msSince(te)});
+                if (er.ok && verifyEffect(os, rr2.action, snap)) {
+                    history.push_back(rr2.action);
+                    rep.actions.push_back(rr2.action);
+                    rep.notes.push_back("mid-plan local rule: " + rr2.why);
+                    continue;
+                }
+                rep.notes.push_back(
+                    "mid-plan rule failed verify/execute; using brain");
+            }
+        }
+
         auto tc = Clock::now();
         auto screen = compressor_.compress(snap, transcript, cfg_.treeTokenBudget,
                                            cfg_.maxNodes);
         rep.timings.push_back({screen.cacheHit ? "screen_cached" : "screen_compress",
                                msSince(tc)});
 
-        double estTokens = (double)(estimateTokens(transcript) + screen.tokens + 200);
-        if (!bucket.tryAcquire(estTokens, nowMs())) {
-            // Shed context once before giving up — cheaper than a 429.
-            auto smaller = compressor_.compress(snap, transcript,
-                                                cfg_.treeTokenBudget / 2,
-                                                cfg_.maxNodes / 2);
-            estTokens = (double)(estimateTokens(transcript) + smaller.tokens + 200);
-            if (!bucket.tryAcquire(estTokens, nowMs())) {
-                rep.notes.push_back(
-                    "token bucket exhausted; aborting before burning TPM budget");
-                break;
-            }
-            screen = smaller;
-            rep.notes.push_back("context compressed harder to fit token bucket");
-        }
-
-        BrainRequest req;
-        req.command = transcript;
-        req.screen = screen.prompt;
-        req.history = history;
-        req.usePlanner = planner;
-        req.maxTokens = planner ? cfg_.maxTokensPlanner : cfg_.maxTokensFast;
-
         Action action;
         bool got = false;
-        for (int attempt = 0; attempt <= cfg_.maxRepairs; attempt++) {
-            auto tb = Clock::now();
-            rep.brainCalls++;
-            try {
-                action = brain.nextAction(req);
+        bool fromCache = false;
+        std::string cacheKey;
+        if (cfg_.useDecisionCache) {
+            cacheKey = decisionKey(transcript, screen.prompt, history);
+            auto it = decisionCache_.find(cacheKey);
+            if (it != decisionCache_.end()) {
+                action = it->second;
                 got = true;
-            } catch (const std::exception& e) {
-                req.repairNote = e.what();
-                rep.notes.push_back(std::string("brain attempt failed: ") + e.what() +
-                                    (attempt < cfg_.maxRepairs ? " (repairing)" : ""));
+                fromCache = true;
+                rep.timings.push_back({"decision_cache", 0.0});
+                rep.notes.push_back(
+                    "decision cache hit (exact command+screen+history); "
+                    "no brain call, no quota spent");
             }
-            rep.timings.push_back({planner ? "brain_planner" : "brain_fast",
-                                   msSince(tb)});
-            if (got) break;
+        }
+
+        if (!got) {
+            // Per-tier rate guards: planner bursts cannot starve the fast
+            // tier and vice versa (Groq limits are per-model).
+            TokenBucket* tpmB = planner ? &plannerTpm_ : &fastTpm_;
+            TokenBucket* rpmB = planner ? &plannerRpm_ : &fastRpm_;
+            if (rpmB->available(nowMs()) < 1) {
+                rep.notes.push_back(
+                    "RPM bucket exhausted; aborting before a doomed request");
+                break;
+            }
+            double estTokens =
+                (double)(estimateTokens(transcript) + screen.tokens + 200);
+            if (!tpmB->tryAcquire(estTokens, nowMs())) {
+                // Shed context once before giving up — cheaper than a 429.
+                auto smaller = compressor_.compress(snap, transcript,
+                                                    cfg_.treeTokenBudget / 2,
+                                                    cfg_.maxNodes / 2);
+                estTokens =
+                    (double)(estimateTokens(transcript) + smaller.tokens + 200);
+                if (!tpmB->tryAcquire(estTokens, nowMs())) {
+                    rep.notes.push_back(
+                        "token bucket exhausted; aborting before burning TPM budget");
+                    break;
+                }
+                screen = smaller;
+                rep.notes.push_back(
+                    "context compressed harder to fit token bucket");
+            }
+            if (!rpmB->tryAcquire(1, nowMs())) {
+                rep.notes.push_back(
+                    "RPM bucket exhausted; aborting before a doomed request");
+                break;
+            }
+
+            BrainRequest req;
+            req.command = transcript;
+            req.screen = screen.prompt;
+            req.history = history;
+            req.usePlanner = planner;
+            req.maxTokens = planner ? cfg_.maxTokensPlanner : cfg_.maxTokensFast;
+
+            for (int attempt = 0; attempt <= cfg_.maxRepairs; attempt++) {
+                if (!consumeDailyBudget(rep)) break;  // RPD cap: abort run
+                auto tb = Clock::now();
+                rep.brainCalls++;
+                try {
+                    action = brain.nextAction(req);
+                    got = true;
+                } catch (const std::exception& e) {
+                    req.repairNote = e.what();
+                    rep.notes.push_back(
+                        std::string("brain attempt failed: ") + e.what() +
+                        (attempt < cfg_.maxRepairs ? " (repairing)" : ""));
+                    // Rate-limit aware wait: honour Retry-After, else
+                    // capped backoff. Longer than the configured max wait
+                    // -> abort cleanly instead of hanging the user.
+                    if (attempt < cfg_.maxRepairs &&
+                        looksLikeRateLimit(e.what())) {
+                        long ra = parseRetryAfterSec(e.what());
+                        uint64_t wait = rateLimitBackoffMs(attempt, ra);
+                        if (wait > cfg_.maxRateLimitWaitMs) {
+                            rep.notes.push_back(
+                                "rate limited; required wait exceeds "
+                                "maxRateLimitWaitMs; aborting");
+                        } else {
+                            rep.notes.push_back("rate limited; waiting " +
+                                                std::to_string(wait) + "ms");
+                            sleepFor(wait);
+                        }
+                    }
+                }
+                rep.timings.push_back({planner ? "brain_planner" : "brain_fast",
+                                       msSince(tb)});
+                if (got) break;
+            }
         }
         if (!got) break;
+        (void)fromCache;  // confirmation/verify gates below still apply
 
         if (action.type == ActionType::Delegate) {
             planner = true;
@@ -261,6 +394,22 @@ RunReport Orchestrator::run(const std::string& transcript, IBrain& brain,
             rep.notes.push_back(
                 "verify failed after action; replanning on fresh tree");
             continue;
+        }
+
+        // Memoize verified decisions for exact-state repeats. Shell is
+        // never cached (always fresh + confirmed); Done is terminal.
+        if (cfg_.useDecisionCache && !fromCache && !cacheKey.empty()) {
+            switch (action.type) {
+                case ActionType::Click:
+                case ActionType::Type:
+                case ActionType::Scroll:
+                case ActionType::Shortcut:
+                case ActionType::OpenUrl:
+                    decisionCache_[cacheKey] = action;
+                    break;
+                default:
+                    break;
+            }
         }
     }
 

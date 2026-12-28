@@ -102,8 +102,9 @@ RuleEngine::Result RuleEngine::tryRule(const std::string& transcript,
         }
     }
 
-    // --- scroll ---
-    if (words.count("scroll") || words.count("page")) {
+    // --- scroll (but "reload/refresh the page" is a reload, handled below) ---
+    if ((words.count("scroll") || words.count("page")) &&
+        !words.count("reload") && !words.count("refresh")) {
         int amount = 3;
         int parsed;
         if (parseIntToken(lower, parsed)) amount = parsed;
@@ -151,6 +152,33 @@ RuleEngine::Result RuleEngine::tryRule(const std::string& transcript,
         r.matched = true;
         r.why = "press enter";
         r.action = Action::shortcut({"enter"});
+        return r;
+    }
+
+    // --- navigation / window shortcuts ---
+    if (words.count("back")) {
+        r.matched = true; r.why = "go back";
+        r.action = Action::shortcut({"alt", "left"});
+        return r;
+    }
+    if (words.count("reload") || words.count("refresh")) {
+        r.matched = true; r.why = "reload/refresh";
+        r.action = Action::shortcut({"f5"});
+        return r;
+    }
+    if (words.count("new") && words.count("tab")) {
+        r.matched = true; r.why = "new tab";
+        r.action = Action::shortcut({kMod, "t"});
+        return r;
+    }
+    if (words.count("undo")) {
+        r.matched = true; r.why = "undo";
+        r.action = Action::shortcut({kMod, "z"});
+        return r;
+    }
+    if (words.count("redo")) {
+        r.matched = true; r.why = "redo";
+        r.action = Action::shortcut({kMod, "shift", "z"});
         return r;
     }
 

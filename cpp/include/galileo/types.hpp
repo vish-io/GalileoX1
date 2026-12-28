@@ -114,7 +114,16 @@ struct Config {
     bool enableShell = false;          // shell tool opt-in (confirm still applies)
     bool useRuleEngine = true;         // zero-LLM fast path for trivial commands
     uint64_t deadlineMs = 0;           // 0 = no deadline; else abort between steps
-    double tokensPerMinute = 6000;     // local TPM guard mirroring Groq free tier
+    // Rate-limit guards (Groq free tier is per-model; fast and planner
+    // tiers get separate buckets so planner bursts never starve simple
+    // commands). See docs/RATE_LIMITS.md.
+    double fastTpmPerMinute = 6000;    // TPM bucket for the fast tier
+    double plannerTpmPerMinute = 6000; // TPM bucket for the planner tier
+    double fastRequestsPerMinute = 30;
+    double plannerRequestsPerMinute = 30;
+    long requestsPerDay = 0;           // 0 = unlimited (set to your plan's RPD)
+    uint64_t maxRateLimitWaitMs = 3000;  // abort instead of waiting longer
+    bool useDecisionCache = true;      // exact (command, screen, history) memo
 };
 
 // ---- small fast string helpers (hot path: no allocation where avoidable) ----

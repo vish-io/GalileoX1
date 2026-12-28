@@ -9,8 +9,10 @@
 #include "galileo/brain.hpp"
 #include "galileo/compressor.hpp"
 #include "galileo/os_agent.hpp"
+#include "galileo/token_bucket.hpp"
 #include "galileo/types.hpp"
 #include <functional>
+#include <unordered_map>
 
 namespace galileo {
 
@@ -54,12 +56,33 @@ public:
     RunReport run(const std::string& transcript, IBrain& brain, IOsAgent& os,
                   const ConfirmFn& confirm = nullptr);
 
+    // Injectable sleep used for rate-limit waits (tests record instead of
+    // sleeping). Default (unset) = real sleep.
+    void setSleeper(std::function<void(uint64_t)> fn) { sleeper_ = std::move(fn); }
+    void clearDecisionCache() { decisionCache_.clear(); }
+
 private:
     ExecResult execute(IOsAgent& os, const Action& a);
     bool verifyEffect(IOsAgent& os, const Action& a, const UiSnapshot& before);
+    bool consumeDailyBudget(RunReport& rep);  // false -> daily cap reached
+    std::string decisionKey(const std::string& transcript, const std::string& screen,
+                            const std::vector<Action>& history) const;
 
     Config cfg_;
     Compressor compressor_;
+    std::function<void(uint64_t)> sleeper_;
+
+    // Persistent rate-limit state across run() calls (buckets refill by
+    // wall clock; daily counter resets on UTC day rollover).
+    bool bucketsInit_ = false;
+    TokenBucket fastTpm_, plannerTpm_, fastRpm_, plannerRpm_;
+    int64_t dailyDay_ = -1;
+    long dailyUsed_ = 0;
+
+    // Exact-match decision memo: (command, compressed screen, history) ->
+    // verified action. Consulted only after rules; the destructive/shell
+    // confirmation gate still applies to cached actions.
+    std::unordered_map<std::string, Action> decisionCache_;
 };
 
 }  // namespace galileo

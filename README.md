@@ -12,7 +12,8 @@ to a **~360–560 ms end-to-end budget** and to Groq's free-tier limits.
 > timings). The two-tier orchestrator, UI-tree compression, token budgeting
 > and latency reporting are implemented and unit-tested; real UIA/AX
 > driving, mic capture and the ONNX models land in Milestones 2–4. See
-> `docs/ULTRAFAST.md` for the speed/flawlessness design and `docs/PLAN.md`
+> `docs/ULTRAFAST.md` for the speed/flawlessness design, `docs/RATE_LIMITS.md`
+> for how Groq rate limits are avoided entirely, and `docs/PLAN.md`
 > for the honest state of every piece.
 
 ## Quick start

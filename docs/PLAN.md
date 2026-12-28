@@ -284,3 +284,18 @@ techniques now implemented in the C++ core (rule fast-path, prewarming,
 fingerprint re-resolution, verify-after-act, guard ladder) with 59
 passing tests. The Rust workspace remains in-tree as the original
 skeleton; C++ is the path forward.
+
+---
+
+## Addendum 3 (2026-12-28): rate-limit-proofing
+
+Full catalogue in `docs/RATE_LIMITS.md`. Implemented in the C++ core:
+per-tier TPM+RPM token buckets (persistent across runs), daily request
+cap, exact-match decision cache (verified actions only), mid-plan rule
+re-checks with fired-once guard, per-model ladder fallback
+(`LadderBrain` + `GroqBrain` model pinning — quotas are per-model),
+Retry-After parsing with capped backoff and wait-vs-abort policy.
+Roadmap: learned rules, on-device classifier, delta screens with
+id-index, batched actions, circuit breaker, telemetry-fed buckets.
+Governing principle: under budget pressure we wait, shed, or ask —
+we never lower accuracy to stay fast.
