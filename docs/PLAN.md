@@ -253,3 +253,19 @@ enable_shell = false
 - CI: Linux (logic), `windows-latest` + `macos-latest` (compile + smoke).
   UI-driving tests are manual/hardware until a GUI test rig exists — say so
   in the release notes rather than pretending otherwise.
+
+---
+
+## Addendum (2026-12-28): language feasibility, measured
+
+Rust/Go toolchains cannot be installed in the authoring sandbox (egress
+allow-list blocks `static.rust-lang.org` / `go.dev`; neither publishes
+binaries on the reachable GitHub). The fastest language that can be
+compiled, run and tested *there* is **C++ (`g++ -O3`)**, ~19x faster
+than Python 3.11 and ~1.9x faster than Node 22 on this pipeline's local
+workload (VAD scan + UI-tree rank/compress + JSON parse + diff; medians
+0.21 ms / 0.40 ms / 4.07 ms per step). Crucially, local compute is not
+the 600 ms bottleneck in any of them — Groq round-trips are — so the
+Rust architecture above is unaffected; C++ is the fallback if
+development must happen inside that sandbox. Full numbers:
+`docs/BENCHMARKS.md`, sources in `bench/`.
