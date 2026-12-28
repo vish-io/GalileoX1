@@ -26,9 +26,14 @@
 #include "galileo/app_paths.hpp"
 #include "galileo/groq_key.hpp"
 #include "galileo/model_manager.hpp"
+#include "galileo/brain.hpp"
+#include "galileo/memory_os.hpp"
+#include "galileo/orchestrator.hpp"
 #include "galileo/sha256.hpp"
+#include "galileo/types.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -49,8 +54,9 @@ constexpr UINT WM_DL_PROGRESS = WM_APP + 1;
 constexpr UINT WM_DL_DONE = WM_APP + 2;
 constexpr UINT WM_KEY_DONE = WM_APP + 3;
 constexpr UINT WM_DETECT_DONE = WM_APP + 4;
+constexpr UINT WM_DEMO_DONE = WM_APP + 5;
 
-enum Page { PAGE_MODEL = 0, PAGE_KEY = 1, PAGE_DONE = 2 };
+enum Page { PAGE_MODEL = 0, PAGE_KEY = 1, PAGE_DONE = 2, PAGE_DEMO = 3 };
 
 enum CtlId {
     IDC_TITLE = 100,
@@ -72,6 +78,7 @@ enum CtlId {
     IDC_BTN_DEMO,
     IDC_BTN_BACK,
     IDC_BTN_NEXT,
+    IDC_DEMO_OUTPUT,
 };
 
 struct App {
@@ -84,6 +91,8 @@ struct App {
         keyStatus = nullptr;
     HWND summary = nullptr, btnDemo = nullptr, backBtn = nullptr,
         nextBtn = nullptr;
+    HWND demoOutput = nullptr;
+    bool demoBusy = false;
     HFONT fontBody = nullptr, fontTitle = nullptr, fontSmall = nullptr;
     HBRUSH whiteBrush = nullptr;
     Page page = PAGE_MODEL;
@@ -146,11 +155,21 @@ std::wstring getText(HWND h) {
     return std::wstring(buf, (size_t)(n > 0 ? n : 0));
 }
 
-fs::path exeDirectory() {
-    wchar_t buf[MAX_PATH];
-    DWORD n = ::GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return {};
-    return fs::path(buf).parent_path();
+// Best-effort diagnostics: append stage markers to
+// %TEMP%\GalileoX1-setup.log so a failed launch is debuggable from
+// the user's report alone. Never throws, never blocks.
+void logLine(const char* stage) {
+    try {
+        wchar_t tmp[MAX_PATH];
+        DWORD n = ::GetTempPathW(MAX_PATH, tmp);
+        if (n == 0 || n >= MAX_PATH) return;
+        fs::path pth = fs::path(tmp) / L"GalileoX1-setup.log";
+        FILE* f = ::_wfopen(pth.c_str(), L"a");
+        if (!f) return;
+        ::fprintf(f, "[galileo-setup] %s\n", stage);
+        ::fclose(f);
+    } catch (...) {
+    }
 }
 
 // ---------------- worker threads ----------------
@@ -175,18 +194,26 @@ DWORD WINAPI dlThread(LPVOID p) {
     ModelManager* mm = ctx->mm;
     ModelManager::DownloadOptions opts = ctx->opts;
     delete ctx;
-    auto prog = [hwnd](double frac, uint64_t done, uint64_t total) {
-        DlProgress* d = new DlProgress{frac, done, total};
-        ::PostMessageW(hwnd, WM_DL_PROGRESS, 0, (LPARAM)d);
-    };
-    ModelManager::DownloadResult res = mm->download(opts, prog);
     DlResult* out = new DlResult();
-    out->ok = res.ok;
-    out->already = res.alreadyInstalled;
-    out->verified = res.verified;
-    out->bytes = res.bytes;
-    out->path = res.path;
-    out->error = res.error;
+    try {
+        auto prog = [hwnd](double frac, uint64_t done, uint64_t total) {
+            DlProgress* d = new DlProgress{frac, done, total};
+            ::PostMessageW(hwnd, WM_DL_PROGRESS, 0, (LPARAM)d);
+        };
+        ModelManager::DownloadResult res = mm->download(opts, prog);
+        out->ok = res.ok;
+        out->already = res.alreadyInstalled;
+        out->verified = res.verified;
+        out->bytes = res.bytes;
+        out->path = res.path;
+        out->error = res.error;
+    } catch (const std::exception& e) {
+        out->ok = false;
+        out->error = std::string("unexpected error: ") + e.what();
+    } catch (...) {
+        out->ok = false;
+        out->error = "unexpected error during download";
+    }
     ::PostMessageW(hwnd, WM_DL_DONE, 0, (LPARAM)out);
     return 0;
 }
@@ -205,12 +232,16 @@ DWORD WINAPI detectThread(LPVOID p) {
     ModelManager* mm = ctx->mm;
     delete ctx;
     DetectResult* r = new DetectResult();
-    r->found = mm->discover();
-    const std::string pinned = ModelManager::defaultSha256();
-    for (auto& d : r->found) {
-        std::string hex, err;
-        bool ok = sha256FileHex(d.path.string(), hex, err) && hex == pinned;
-        r->verified.push_back(ok ? (char)1 : (char)0);
+    try {
+        r->found = mm->discover();
+        const std::string pinned = ModelManager::defaultSha256();
+        for (auto& d : r->found) {
+            std::string hex, err;
+            bool ok = sha256FileHex(d.path.string(), hex, err) && hex == pinned;
+            r->verified.push_back(ok ? (char)1 : (char)0);
+        }
+    } catch (...) {
+        // Keep whatever was found; the UI labels what it knows.
     }
     ::PostMessageW(hwnd, WM_DETECT_DONE, 0, (LPARAM)r);
     return 0;
@@ -230,9 +261,116 @@ DWORD WINAPI keyThread(LPVOID p) {
     std::string key = ctx->key;
     delete ctx;
     KeyResult* r = new KeyResult();
-    r->v = validateGroqKey(key);
+    try {
+        r->v = validateGroqKey(key);
+    } catch (const std::exception& e) {
+        r->v.formatOk = true;
+        r->v.message = std::string("unexpected error: ") + e.what();
+    } catch (...) {
+        r->v.formatOk = true;
+        r->v.message = "unexpected error during key check";
+    }
     r->key = key;
     ::PostMessageW(hwnd, WM_KEY_DONE, 0, (LPARAM)r);
+    return 0;
+}
+
+
+// Built-in demo (same scenarios as apps/demo.cpp, condensed): runs the
+// real orchestrator against an in-memory desktop and returns its log.
+std::string runEmbeddedDemo() {
+    std::string out;
+    auto line = [&out](const std::string& s) { out += s; out += "\r\n"; };
+    auto makeNode = [](uint32_t id, const char* role, const char* name) {
+        UiNode n;
+        n.id = id; n.role = role; n.name = name;
+        n.x = (int)id * 10; n.y = (int)id * 5; n.w = 80; n.h = 30;
+        return n;
+    };
+    auto makeSnap = [&]() {
+        UiSnapshot s;
+        s.app = "Demo Browser";
+        s.windowTitle = "Example - Sign in";
+        s.generation = 7;
+        s.nodes = {makeNode(1, "textbox", "Email"),
+                   makeNode(2, "textbox", "Password"),
+                   makeNode(3, "button", "Submit"),
+                   makeNode(5, "button", "Pay now")};
+        s.nodes[3].destructive = true;
+        return s;
+    };
+    auto show = [&line](const char* title, const RunReport& r,
+                        const MemoryOsAgent& os, int brainCalls) {
+        char buf[64];
+        line("");
+        line(std::string("== ") + title + " ==");
+        line("transcript : " + r.transcript);
+        line(std::string("completed  : ") + (r.completed ? "yes" : "no") +
+             " (planner=" + (r.plannerUsed ? "yes" : "no") +
+             ", declined=" + (r.declined ? "yes" : "no") + ")");
+        line("brain calls: " + std::to_string(brainCalls) +
+             " | steps: " + std::to_string(r.steps));
+        std::string calls = "os calls   : ";
+        for (auto& c : os.calls()) calls += "[" + c + "] ";
+        line(calls);
+        std::string stages = "stages     : ";
+        for (auto& t : r.timings) {
+            std::snprintf(buf, sizeof(buf), "%.3fms ", t.ms);
+            stages += t.stage + "=" + buf;
+        }
+        line(stages);
+    };
+    line("GalileoX1 built-in demo — runs entirely on this PC.");
+    {
+        Orchestrator orch;
+        MemoryOsAgent os(makeSnap());
+        MockBrain brain({});
+        auto rep = orch.run("click submit", brain, os);
+        show("1. Simple command — local rule, no brain", rep, os,
+             brain.callCount());
+    }
+    {
+        Config cfg;
+        cfg.useRuleEngine = false;
+        Orchestrator orch(cfg);
+        MemoryOsAgent os(makeSnap());
+        MockBrain brain({Action::click(3),
+                         Action::done("Clicked Submit (demo)")});
+        auto rep = orch.run("click submit", brain, os);
+        show("2. Simple command — brain path (rules off)", rep, os,
+             brain.callCount());
+    }
+    {
+        Orchestrator orch;
+        MemoryOsAgent os(makeSnap());
+        MockBrain brain({Action::click(5), Action::done("paid")});
+        auto rep = orch.run("hit the payment button right away", brain, os,
+                            [](const Action&) { return false; });
+        show("3. Destructive 'Pay now' — confirmation denied, "
+             "nothing clicked",
+             rep, os, brain.callCount());
+    }
+    line("");
+    line("Rule path = 0 AI calls. That speed is the point of GalileoX1.");
+    return out;
+}
+
+struct DemoCtx {
+    HWND hwnd;
+};
+DWORD WINAPI demoThread(LPVOID p) {
+    DemoCtx* ctx = (DemoCtx*)p;
+    HWND hwnd = ctx->hwnd;
+    delete ctx;
+    std::string* out = new std::string();
+    try {
+        *out = runEmbeddedDemo();
+    } catch (const std::exception& e) {
+        *out = std::string("Demo hit an error: ") + e.what();
+    } catch (...) {
+        *out = "Demo hit an unexpected error.";
+    }
+    ::PostMessageW(hwnd, WM_DEMO_DONE, 0, (LPARAM)out);
     return 0;
 }
 
@@ -248,7 +386,7 @@ bool startThread(LPTHREAD_START_ROUTINE fn, LPVOID param) {
 void refreshButtons() {
     ::EnableWindow(g.btnPrimary, !g.modelBusy && !g.detectBusy);
     ::EnableWindow(g.btnChoose, !g.modelBusy && !g.detectBusy);
-    ::EnableWindow(g.nextBtn, !g.modelBusy);
+    ::EnableWindow(g.nextBtn, g.page != PAGE_DEMO && !g.modelBusy);
     ::EnableWindow(g.backBtn, g.page != PAGE_MODEL && !g.modelBusy);
     ::EnableWindow(g.btnTestKey, !g.keyBusy);
 }
@@ -345,6 +483,7 @@ void showPage(Page page) {
     const bool p1 = page == PAGE_MODEL;
     const bool p2 = page == PAGE_KEY;
     const bool p3 = page == PAGE_DONE;
+    const bool pd = page == PAGE_DEMO;
     show(g.modelStatus, p1); show(g.modelPath, p1);
     show(g.btnPrimary, p1);  show(g.btnChoose, p1);
     show(g.modelNote, p1);   show(g.progress, p1 && g.modelBusy);
@@ -353,6 +492,7 @@ void showPage(Page page) {
     show(g.keyEdit, p2);     show(g.btnTestKey, p2);
     show(g.keyStatus, p2);
     show(g.summary, p3);     show(g.btnDemo, p3);
+    show(g.demoOutput, pd);
 
     if (p1) {
         setText(g.title, L"Speech model");
@@ -360,9 +500,12 @@ void showPage(Page page) {
     } else if (p2) {
         setText(g.title, L"Groq API key");
         setText(g.step, L"Step 2 of 3 · Free key powers the AI brain");
-    } else {
+    } else if (p3) {
         setText(g.title, L"You're all set");
         setText(g.step, L"Step 3 of 3 · Summary");
+    } else {
+        setText(g.title, L"Built-in demo");
+        setText(g.step, L"Step 3 of 3 · Runs entirely on this PC");
     }
     setText(g.nextBtn, p3 ? L"Finish" : L"Next ›");
     refreshButtons();
@@ -461,17 +604,16 @@ void onTestKeyClicked() {
 }
 
 void onDemoClicked() {
-    fs::path demo = exeDirectory() / L"galileo-demo.exe";
-    std::error_code ec;
-    if (fs::exists(demo, ec)) {
-        ::ShellExecuteW(g.hwnd, L"open", demo.c_str(), nullptr, nullptr,
-                        SW_SHOWNORMAL);
-    } else {
-        ::MessageBoxW(g.hwnd,
-                      L"galileo-demo.exe wasn't included next to this "
-                      L"setup app. The setup itself is complete — the "
-                      L"demo is optional.",
-                      L"GalileoX1 Setup", MB_OK | MB_ICONINFORMATION);
+    if (g.demoBusy) return;
+    showPage(PAGE_DEMO);
+    setText(g.demoOutput, L"Running the built-in demo…");
+    DemoCtx* ctx = new DemoCtx();
+    ctx->hwnd = g.hwnd;
+    g.demoBusy = true;
+    if (!startThread(demoThread, ctx)) {
+        delete ctx;
+        g.demoBusy = false;
+        setText(g.demoOutput, L"✗ Could not start the demo. Please retry.");
     }
 }
 
@@ -489,6 +631,11 @@ HWND addCtl(const wchar_t* cls, const wchar_t* text, DWORD style, int x,
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
+            // CRITICAL: g.hwnd must be set here — CreateWindowExW sends
+            // WM_CREATE before returning, so wWinMain's assignment after
+            // creation is too late for child controls (they were being
+            // parented to nullptr and never appeared: blank window).
+            g.hwnd = hwnd;
             g.fontTitle = ::CreateFontW(-19, 0, 0, 0, FW_BOLD, FALSE, FALSE,
                                         FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -521,8 +668,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  24, 140, 496, 38, IDC_MODEL_PATH, g.fontSmall);
             g.btnPrimary = addCtl(
                 L"BUTTON", L"Download model",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 24,
-                192, 190, 36, IDC_BTN_PRIMARY, g.fontBody);
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP, 24, 192, 190, 36, IDC_BTN_PRIMARY, g.fontBody);
             g.btnChoose = addCtl(L"BUTTON", L"Choose file…",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP, 226, 192,
                                  170, 36, IDC_BTN_CHOOSE, g.fontBody);
@@ -558,8 +704,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                    ES_PASSWORD | ES_AUTOHSCROLL,
                                24, 234, 496, 30, IDC_KEY_EDIT, g.fontBody);
             g.btnTestKey = addCtl(L"BUTTON", L"Test && save key",
-                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP |
-                                      BS_DEFPUSHBUTTON,
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                   24, 278, 190, 36, IDC_BTN_TESTKEY, g.fontBody);
             g.keyStatus = addCtl(L"STATIC", L"", stat, 24, 324, 496, 44,
                                  IDC_KEY_STATUS, g.fontBody);
@@ -567,9 +712,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // Page 3 — summary
             g.summary = addCtl(L"STATIC", L"", stat, 24, 84, 496, 205,
                                IDC_SUMMARY, g.fontBody);
-            g.btnDemo = addCtl(L"BUTTON", L"Open the demo",
+            g.btnDemo = addCtl(L"BUTTON", L"Run built-in demo",
                                WS_CHILD | WS_VISIBLE | WS_TABSTOP, 24, 300,
                                190, 36, IDC_BTN_DEMO, g.fontBody);
+            g.demoOutput = addCtl(L"EDIT", L"",
+                                  WS_CHILD | WS_VISIBLE | WS_BORDER |
+                                      ES_READONLY | ES_MULTILINE |
+                                      ES_AUTOVSCROLL | WS_VSCROLL,
+                                  24, 84, 496, 288, IDC_DEMO_OUTPUT,
+                                  g.fontSmall);
 
             // Footer
             g.backBtn = addCtl(L"BUTTON", L"‹ Back",
@@ -617,6 +768,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDC_BTN_BACK:
                     if (g.page == PAGE_KEY) showPage(PAGE_MODEL);
                     else if (g.page == PAGE_DONE) showPage(PAGE_KEY);
+                    else if (g.page == PAGE_DEMO) showPage(PAGE_DONE);
                     break;
                 case IDC_BTN_NEXT:
                     if (!g.modelBusy) {
@@ -672,6 +824,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_DETECT_DONE: {
             DetectResult* r = (DetectResult*)lp;
+            logLine("detect done");
             g.detectBusy = false;
             if (r) {
                 for (size_t i = 0; i < r->found.size(); ++i) {
@@ -735,6 +888,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             refreshKeyExisting();
             return 0;
         }
+        case WM_DEMO_DONE: {
+            std::string* out = (std::string*)lp;
+            g.demoBusy = false;
+            logLine("demo done");
+            if (out) {
+                setText(g.demoOutput, widen(*out));
+                delete out;
+            }
+            return 0;
+        }
         case WM_CLOSE: {
             if (g.modelBusy || g.keyBusy || g.detectBusy) {
                 int ans = ::MessageBoxW(
@@ -761,7 +924,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
-int runSetup(HINSTANCE hInst, int nShow) {
+int runSetupInner(HINSTANCE hInst, int nShow) {
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
     icc.dwICC = ICC_PROGRESS_CLASS;
@@ -787,6 +950,7 @@ int runSetup(HINSTANCE hInst, int nShow) {
                                CW_USEDEFAULT, CW_USEDEFAULT, 544, 468,
                                nullptr, nullptr, hInst, nullptr);
     if (!g.hwnd) return 1;
+    logLine("window created");
     ::ShowWindow(g.hwnd, nShow);
     ::UpdateWindow(g.hwnd);
 
@@ -798,6 +962,28 @@ int runSetup(HINSTANCE hInst, int nShow) {
         }
     }
     return (int)msg.wParam;
+}
+
+int runSetup(HINSTANCE hInst, int nShow) {
+    logLine("start");
+    try {
+        return runSetupInner(hInst, nShow);
+    } catch (const std::exception& e) {
+        logLine("fatal error");
+        std::string m =
+            std::string("GalileoX1 hit an error:\n\n") + e.what() +
+            "\n\nDetails: %TEMP%\\GalileoX1-setup.log\n"
+            "Please send that file if you report this.";
+        ::MessageBoxA(nullptr, m.c_str(), "GalileoX1", MB_OK | MB_ICONERROR);
+        return 1;
+    } catch (...) {
+        logLine("fatal unknown error");
+        ::MessageBoxA(nullptr,
+                      "GalileoX1 hit an unexpected error.\n\n"
+                      "Details: %TEMP%\\GalileoX1-setup.log",
+                      "GalileoX1", MB_OK | MB_ICONERROR);
+        return 1;
+    }
 }
 
 #ifndef UNICODE
