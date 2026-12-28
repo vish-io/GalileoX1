@@ -559,21 +559,30 @@ std::vector<ModelManager::DiscoveredModel> ModelManager::discover() const {
     // Hugging Face cache: hub/models--<org>--<repo>/snapshots/<rev>/*.onnx
     const fs::path profile = app_paths::userProfileDir();
     const fs::path hub = profile / ".cache" / "huggingface" / "hub";
-    std::error_code ec;
-    for (const auto& repo : fs::directory_iterator(hub, ec)) {
-        const std::string name = repo.path().filename().string();
+    // error_code increments only: scanning must never throw (a throw
+    // inside the GUI's detect thread would kill the process).
+    std::error_code ecHub, ecSnap, ecFile;
+    for (auto repo = fs::directory_iterator(hub, ecHub);
+         !ecHub && repo != fs::directory_iterator(); repo.increment(ecHub)) {
+        const std::string name = repo->path().filename().string();
         if (name.rfind("models--", 0) != 0) continue;
         if (name.find("cohere") == std::string::npos &&
             name.find("Cohere") == std::string::npos)
             continue;
-        const fs::path snapshots = repo.path() / "snapshots";
-        for (const auto& snap : fs::directory_iterator(snapshots, ec)) {
-            if (!snap.is_directory(ec)) continue;
-            for (const auto& f : fs::directory_iterator(snap.path(), ec)) {
-                if (f.path().extension() == ".onnx")
-                    add(f.path(), "Hugging Face cache", false);
+        const fs::path snapshots = repo->path() / "snapshots";
+        for (auto snap = fs::directory_iterator(snapshots, ecSnap);
+             !ecSnap && snap != fs::directory_iterator();
+             snap.increment(ecSnap)) {
+            if (!snap->is_directory(ecSnap)) { ecSnap.clear(); continue; }
+            for (auto f = fs::directory_iterator(snap->path(), ecFile);
+                 !ecFile && f != fs::directory_iterator();
+                 f.increment(ecFile)) {
+                if (f->path().extension() == ".onnx")
+                    add(f->path(), "Hugging Face cache", false);
             }
+            ecFile.clear();
         }
+        ecSnap.clear();
     }
 
     add(app_paths::downloadsDir() / fileName_, "Downloads folder", false);
