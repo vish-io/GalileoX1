@@ -7,7 +7,7 @@ Groq model for simple commands (~150–220 ms, one round-trip), and a larger
 Groq planner model only when a command is genuinely multi-step — all sized
 to a **~360–560 ms end-to-end budget** and to Groq's free-tier limits.
 
-> Status: **C++ is the chosen implementation language** (`cpp/`, 168 tests
+> Status: **C++ is the chosen implementation language** (`cpp/`, 169 tests (171 with ONNX Runtime + test graph)
 > passing, demo narrates rule/planner/stale-id/confirmation paths with
 > timings). The two-tier orchestrator, UI-tree compression, token budgeting
 > and latency reporting are implemented and unit-tested; real UIA/AX
@@ -21,7 +21,7 @@ to a **~360–560 ms end-to-end budget** and to Groq's free-tier limits.
 **C++ (chosen implementation language — see `docs/BENCHMARKS.md`):**
 
 ```sh
-make -C cpp test   # 168 tests: rules, planner loop, stale-id recovery, guards…
+make -C cpp test   # 169 tests (171 with ONNX Runtime + test graph): rules, planner loop, stale-id recovery, guards…
 make -C cpp demo   # narrated scenarios with per-stage timings
 ```
 

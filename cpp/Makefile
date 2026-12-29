@@ -10,21 +10,39 @@ PLATFORM := $(shell uname -s)
 
 ifeq ($(PLATFORM),Windows_NT)
   PLATFORM_SRC := src/windows_os.cpp
-  LDLIBS += -lwinhttp
+  LDLIBS += -lwinhttp -lole32 -loleaut32  # UIA via COM (no uiautomation import lib needed)
 else ifeq ($(PLATFORM),Darwin)
   PLATFORM_SRC := src/macos_os.cpp
+  LDLIBS += -framework ApplicationServices -framework CoreServices
 else
   PLATFORM_SRC := src/platform_linux.cpp
 endif
 LIB_SRC := src/json.cpp src/compressor.cpp src/rule_engine.cpp src/brain_stub.cpp \
            src/groq_brain.cpp src/audio.cpp src/learned_rules.cpp src/sha256.cpp \
-           src/model_manager.cpp src/groq_key.cpp src/orchestrator.cpp $(PLATFORM_SRC)
+           src/model_manager.cpp src/groq_key.cpp src/audio_capture.cpp src/cohere_transcriber.cpp src/orchestrator.cpp $(PLATFORM_SRC)
 
 # Live Groq transport when libcurl headers are available (Linux/macOS dev
 # machines); sandbox builds fall back to MockBrain-only GroqBrain stub.
 ifneq ($(wildcard /usr/include/curl/curl.h),)
   CXXFLAGS += -DGALILEO_HAVE_CURL
   LDLIBS += -lcurl
+endif
+
+# ONNX Runtime STT when ORT_DIR points at a runtime install
+# (include/ + lib/); headers are vendored in third_party/.
+ifdef ORT_DIR
+  CXXFLAGS += -DGALILEO_HAVE_ONNX -Ithird_party/onnxruntime_include
+  LDLIBS += -L$(ORT_DIR)/lib -lonnxruntime -Wl,-rpath,$(ORT_DIR)/lib
+endif
+
+# Runtime-loaded ONNX Runtime (single-file builds: the library is
+# dlopen'd/LoadLibrary'd at first transcription — extract it from an
+# embedded overlay with EMBED_ORT_DLL=<libonnxruntime.(dll|so|dylib)>).
+ifdef ORT_DYNAMIC
+  CXXFLAGS += -DGALILEO_HAVE_ONNX_DYNAMIC -Ithird_party/onnxruntime_include
+ifneq ($(PLATFORM),Windows_NT)
+  LDLIBS += -ldl
+endif
 endif
 
 BUILD := build
@@ -62,6 +80,9 @@ $(BUILD)/GalileoX1-SetupWin32.exe: apps/setup_gui.cpp $(LIB_OBJ) $(HEADERS)
 
 $(APP_EXE): apps/galileo_app.cpp $(LIB_OBJ) $(HEADERS)
 	$(CXX) $(CXXFLAGS) $(APP_GUI) -pthread apps/galileo_app.cpp $(LIB_OBJ) -o $@ $(LDLIBS) $(APP_LDLIBS)
+ifneq ($(EMBED_ORT_DLL),)
+	python3 tools/embed_ort.py $@ $(EMBED_ORT_DLL)
+endif
 
 test: $(BUILD)/galileo-tests
 	./$(BUILD)/galileo-tests

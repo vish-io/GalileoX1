@@ -1,12 +1,15 @@
 #pragma once
 // STT seam (PLAN §6). StubTranscriber drives tests/demo today.
-// Cohere Transcribe 2 Nano via ONNX Runtime (streamed chunks, DirectML /
-// CoreML providers) implements this interface in M4; whisper.cpp is the
-// documented fallback behind the same surface. Interrupt/none of the
-// orchestrator depends on which model is behind it.
+// CohereNanoTranscriber loads the downloaded INT8 ONNX model via ONNX
+// Runtime when built with GALILEO_HAVE_ONNX (see src/cohere_transcriber.cpp
+// — graph inputs/outputs are introspected at runtime, decoded via a
+// `<model>.vocab.txt` sidecar when the graph emits token ids, or used
+// directly when it emits text). Without ONNX it fails loudly with
+// actionable messages instead of pretending to transcribe.
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -31,45 +34,25 @@ private:
     int calls_ = 0;
 };
 
-// Cohere Transcribe 2 Nano (ONNX) transcriber — M4 seam. Until the ONNX
-// Runtime build lands it fails with actionable messages instead of
-// pretending to transcribe: missing model -> point at the setup command;
-// present model -> this build needs GALILEO_HAVE_ONNX.
+// Cohere Transcribe 2 Nano (ONNX) transcriber. Model resolution:
+// GALILEO_MODEL_PATH (if it points at an existing file) wins over the
+// constructor path — this is how a model found elsewhere on the PC by
+// setup discovery gets used without copying. Missing model -> error
+// points at setup. No-ONNX build -> error says how to enable it.
 class CohereNanoTranscriber : public ITranscriber {
 public:
-    explicit CohereNanoTranscriber(std::filesystem::path modelPath)
-        : modelPath_(std::move(modelPath)) {}
-    std::string transcribe(const float* /*s*/, size_t /*n*/,
-                           uint32_t /*r*/) override {
-        ++calls_;
-        std::error_code ec;
-        // GALILEO_MODEL_PATH may point at a model already on this PC.
-        std::filesystem::path effective = modelPath_;
-        if (!std::filesystem::exists(effective, ec)) {
-            if (const char* env = std::getenv("GALILEO_MODEL_PATH");
-                env && *env && std::filesystem::exists(env, ec))
-                effective = env;
-        }
-        if (!std::filesystem::exists(effective, ec)) {
-            throw std::runtime_error(
-                "Cohere Transcribe 2 Nano model not found at " +
-                modelPath_.string() +
-                ". Download it with: galileo-setup download-model");
-        }
-#ifdef GALILEO_HAVE_ONNX
-        throw std::runtime_error(
-            "ONNX inference for Cohere Transcribe 2 Nano is not wired yet (M4)");
-#else
-        throw std::runtime_error(
-            "model found at " + effective.string() +
-            ", but this build was compiled without ONNX Runtime "
-            "(GALILEO_HAVE_ONNX). Rebuild with ONNX Runtime, or use "
-            "StubTranscriber for development.");
-#endif
-    }
+    explicit CohereNanoTranscriber(std::filesystem::path modelPath);
+    ~CohereNanoTranscriber();
+    CohereNanoTranscriber(const CohereNanoTranscriber&) = delete;
+    CohereNanoTranscriber& operator=(const CohereNanoTranscriber&) = delete;
+
+    std::string transcribe(const float* samples, size_t n, uint32_t sampleRate) override;
     const std::filesystem::path& modelPath() const { return modelPath_; }
     int calls() const { return calls_; }
 private:
+    struct Impl;
+    void ensureSession(const std::filesystem::path& path);
+    std::unique_ptr<Impl> impl_;
     std::filesystem::path modelPath_;
     int calls_ = 0;
 };

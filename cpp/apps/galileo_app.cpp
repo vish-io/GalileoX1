@@ -14,10 +14,15 @@
 // and model paths never leave this machine except the key-validation
 // request to api.groq.com and the model download itself.
 #include "galileo/app_paths.hpp"
+#include "galileo/audio_capture.hpp"
 #include "galileo/demo_runner.hpp"
+#include "galileo/groq_brain.hpp"
 #include "galileo/groq_key.hpp"
 #include "galileo/model_manager.hpp"
+#include "galileo/orchestrator.hpp"
+#include "galileo/platform_os.hpp"
 #include "galileo/sha256.hpp"
+#include "galileo/transcriber.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -153,6 +158,13 @@ const char* kHtml = R"HTML(<!DOCTYPE html>
       <button id="finishBtn">Finish &amp; close</button>
     </div>
     <pre class="log hidden" id="demoLog"></pre>
+    <div class="nav"><span class="fineprint" id="micInfo"></span></div>
+    <div class="row">
+      <button id="listenBtn">🎙 Listen &amp; act</button>
+    </div>
+    <div class="status hidden" id="listenStatus"></div>
+    <input type="text" id="cmdInput" placeholder="Or type a command (accessibility / testing)">
+    <div class="row"><button class="ghost" id="cmdBtn">Run typed command</button></div>
     <div class="nav"><button class="ghost" id="doneBack">‹ Back</button></div>
   </div>
 </div>
@@ -241,6 +253,22 @@ function render(s) {
   $('summary').style.whiteSpace = 'pre-line';
   $('summary').textContent = lines.join('\n');
   $('doneTitle').textContent = (m.ready && k.present) ? "You're all set" : 'Almost there';
+  // Voice loop state
+  const L = s.listen || {};
+  const lb = $('listenBtn');
+  lb.disabled = !!L.busy;
+  lb.textContent = L.busy ? 'Listening… speak now' : '🎙 Listen & act';
+  const ls = $('listenStatus');
+  if (L.busy || L.message) {
+    ls.classList.remove('hidden');
+    ls.className = 'status' + (L.busy ? '' :
+      (String(L.message).indexOf('Error') === 0 ? ' err' : ' ok'));
+    ls.textContent = L.busy ? 'Listening — speak a command…' :
+      ((L.transcript ? 'Heard: "' + L.transcript + '" — ' : '') + L.message);
+  }
+  $('micInfo').textContent = (L.mics && L.mics.length)
+    ? 'Microphone: ' + L.mics.join(', ')
+    : 'No microphone detected by the OS audio stack yet.';
 }
 async function poll() { try { render(await api('/api/status')); } catch(e) {} }
 $('modelBtn').onclick = async () => {
@@ -270,6 +298,20 @@ $('demoBtn').onclick = async () => {
     pre.textContent = r.log || r.error || '(no output)';
   } catch(e) { pre.textContent = 'Demo request failed: ' + e; }
   $('demoBtn').disabled = false; $('demoBtn').textContent = 'Run built-in demo';
+};
+$('listenBtn').onclick = async () => {
+  $('listenBtn').disabled = true;
+  await api('/api/listen', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  poll();
+};
+$('cmdBtn').onclick = async () => {
+  const t = $('cmdInput').value.trim();
+  if (!t) { alert('Type a command first.'); return; }
+  $('cmdBtn').disabled = true;
+  await api('/api/command', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({text: t})});
+  $('cmdInput').value = '';
+  $('cmdBtn').disabled = false;
+  poll();
 };
 $('finishBtn').onclick = async () => {
   document.querySelector('.wrap').innerHTML =
@@ -407,7 +449,12 @@ struct App {
     // key test
     bool keyBusy = false, keyOk = false;
     std::string keyMessage;
-    std::thread dlThread, keyThread, detectThread;
+    // voice loop: /api/listen (mic) and /api/command (typed) share one
+    // busy slot — only one orchestrated run at a time.
+    bool runBusy = false;
+    std::string runTranscript, runMessage;
+    std::vector<std::string> micDevices;
+    std::thread dlThread, keyThread, detectThread, listenThread, cmdThread;
     explicit App(std::string tok)
         : mm(app_paths::modelsDir()), store(app_paths::groqKeyPath()),
           token(std::move(tok)) {}
@@ -439,7 +486,13 @@ void detectWorker(App* app) {
         }
     } catch (...) {
     }
+    std::vector<std::string> mics;
+    try {
+        mics = AudioCapture::listInputDevices();
+    } catch (...) {
+    }
     std::lock_guard<std::mutex> lk(app->m);
+    app->micDevices = std::move(mics);
     app->checking = false;
 }
 
@@ -528,6 +581,110 @@ void keyWorker(App* app, std::string key) {
     app->keyMessage = msg;
 }
 
+// Brain used when no Groq key is configured: the orchestrator's local
+// rules can still complete simple commands; anything needing the LLM
+// fails with a pointer to Step 2 instead of crashing the run.
+class NoKeyBrain : public IBrain {
+public:
+    Action nextAction(const BrainRequest&) override {
+        throw std::runtime_error(
+            "No Groq API key saved — add one in Step 2 (local rules can "
+            "still handle simple commands)");
+    }
+};
+
+fs::path modelPathFor(App* app) {
+    std::lock_guard<std::mutex> lk(app->m);
+    if (app->modelReady && !app->modelPathStr.empty())
+        return app->modelPathStr;
+    if (app->hasLocal) return app->localPath;
+    return app_paths::modelsDir() / app_paths::defaultModelFileName();
+}
+
+// One orchestrated run against the real platform agent. Destructive
+// and shell actions are declined in this web flow (confirmation would
+// need a dedicated prompt surface); everything else executes.
+std::string executeTranscript(App* app, const std::string& transcript) {
+    Config cfg;
+    cfg.learnedRulesPath = app_paths::learnedRulesPath().string();
+    Orchestrator orch(cfg);
+    auto agent = makePlatformAgent();
+    std::unique_ptr<IBrain> brain;
+    if (auto key = resolveGroqApiKey(app->store); key && !key->empty()) {
+        brain = makeGroqLadder(*key, cfg);
+    } else {
+        brain = std::make_unique<NoKeyBrain>();
+    }
+    RunReport rep = orch.run(transcript, *brain, *agent,
+                             [](const Action&) { return false; });
+    std::string msg;
+    if (rep.declined)
+        msg = "declined a destructive or shell action (confirmation "
+              "required — nothing was executed).";
+    else if (rep.completed)
+        msg = "done.";
+    else
+        msg = "not completed.";
+    for (auto it = rep.actions.rbegin(); it != rep.actions.rend(); ++it) {
+        if (it->type == ActionType::Done && !it->reply.empty()) {
+            msg += " " + it->reply;
+            break;
+        }
+    }
+    for (auto& n : rep.notes) {
+        msg += " ";
+        msg += n;
+    }
+    return msg;
+}
+
+void finishRun(App* app, const std::string& transcript,
+               const std::string& message) {
+    std::lock_guard<std::mutex> lk(app->m);
+    app->runBusy = false;
+    app->runTranscript = transcript;
+    app->runMessage = message;
+}
+
+// Mic path: capture until the VAD ends the utterance, transcribe
+// locally (ONNX), then orchestrate a real desktop run.
+void listenWorker(App* app) {
+    std::string transcript, message;
+    try {
+        AudioCapture cap;
+        EnergyVad vad;
+        CaptureResult capRes = cap.captureUntilSilence(vad, 15);
+        if (!capRes.ok) {
+            message = "Microphone: " + capRes.error;
+        } else {
+            CohereNanoTranscriber stt(modelPathFor(app));
+            transcript = stt.transcribe(capRes.samples.data(),
+                                         capRes.samples.size(),
+                                         capRes.sampleRate);
+            if (!transcript.empty())
+                message = executeTranscript(app, transcript);
+        }
+    } catch (const std::exception& e) {
+        message = std::string("Error: ") + e.what();
+    } catch (...) {
+        message = "Error: unexpected failure while listening.";
+    }
+    finishRun(app, transcript, message);
+}
+
+// Typed path (accessibility/testing): same orchestration, no mic/STT.
+void commandWorker(App* app, std::string text) {
+    std::string message;
+    try {
+        message = executeTranscript(app, text);
+    } catch (const std::exception& e) {
+        message = std::string("Error: ") + e.what();
+    } catch (...) {
+        message = "Error: unexpected failure running command.";
+    }
+    finishRun(app, text, message);
+}
+
 std::string statusJson(App* app) {
     std::string home = app_paths::galileoHome().string();
     auto resolved = resolveGroqApiKey(app->store);
@@ -563,7 +720,16 @@ std::string statusJson(App* app) {
     o += "\"busy\":" + std::string(app->keyBusy ? "true" : "false") + ",";
     o += "\"ok\":" + std::string(app->keyOk ? "true" : "false") + ",";
     o += "\"message\":" + jsonStr(app->keyMessage);
-    o += "}}";
+    o += "},\"listen\":{";
+    o += "\"busy\":" + std::string(app->runBusy ? "true" : "false") + ",";
+    o += "\"transcript\":" + jsonStr(app->runTranscript) + ",";
+    o += "\"message\":" + jsonStr(app->runMessage) + ",";
+    o += "\"mics\":[";
+    for (size_t i = 0; i < app->micDevices.size(); ++i) {
+        if (i) o += ",";
+        o += jsonStr(app->micDevices[i]);
+    }
+    o += "]}}";
     return o;
 }
 
@@ -711,6 +877,45 @@ void handleClient(App* app, Sock s) {
         }
         respond(s, 200, "application/json",
                 "{\"log\":" + jsonStr(log) + "}");
+    } else if (pathOnly == "/api/listen" && req.method == "POST") {
+        bool busy;
+        {
+            std::lock_guard<std::mutex> lk(app->m);
+            busy = app->runBusy;
+            if (!busy) {
+                app->runBusy = true;
+                app->runTranscript.clear();
+                app->runMessage = "Listening — speak a command…";
+            }
+        }
+        if (!busy) {
+            if (app->listenThread.joinable()) app->listenThread.join();
+            app->listenThread = std::thread(listenWorker, app);
+        }
+        respond(s, 200, "application/json", "{\"started\":true}");
+    } else if (pathOnly == "/api/command" && req.method == "POST") {
+        std::string text;
+        extractJsonString(req.body, "text", text);
+        if (text.empty()) {
+            respond(s, 200, "application/json",
+                    "{\"error\":\"empty command\"}");
+        } else {
+            bool busy;
+            {
+                std::lock_guard<std::mutex> lk(app->m);
+                busy = app->runBusy;
+                if (!busy) {
+                    app->runBusy = true;
+                    app->runTranscript.clear();
+                    app->runMessage = "Running…";
+                }
+            }
+            if (!busy) {
+                if (app->cmdThread.joinable()) app->cmdThread.join();
+                app->cmdThread = std::thread(commandWorker, app, text);
+            }
+            respond(s, 200, "application/json", "{\"started\":true}");
+        }
     } else if (pathOnly == "/api/shutdown" && req.method == "POST") {
         respond(s, 200, "application/json", "{\"bye\":true}");
         app->stop = true;
@@ -811,6 +1016,8 @@ int realMain() {
     if (app->detectThread.joinable()) app->detectThread.join();
     if (app->dlThread.joinable()) app->dlThread.join();
     if (app->keyThread.joinable()) app->keyThread.join();
+    if (app->listenThread.joinable()) app->listenThread.join();
+    if (app->cmdThread.joinable()) app->cmdThread.join();
 #if defined(_WIN32)
     ::WSACleanup();
 #endif

@@ -30,7 +30,7 @@ public:
 
 private:
     std::string apiKey_, baseUrl_, fastModel_, plannerModel_, modelOverride_;
-    void* curl_ = nullptr;  // CURL* held opaque to keep the header light
+    [[maybe_unused]] void* curl_ = nullptr;  // CURL* opaque (unused w/o libcurl)
     int calls_ = 0;
     long lastRetryAfterSec_ = -1;
     long lastRemainingTokens_ = -1;

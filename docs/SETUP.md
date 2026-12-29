@@ -26,6 +26,17 @@ token; close the tab anytime and reopen the app to resume):
 3. **Done** — plain-language summary, built-in demo button,
    **Finish & close**.
 
+After setup, the wizard's final step has **🎙 Listen & act**: click it,
+speak a command ("click Submit"), and GalileoX1 listens on this PC's
+microphone, transcribes locally, plans (local rules first, Groq when
+needed), and acts on the real desktop. Destructive or shell actions
+are declined in this flow — nothing dangerous executes without an
+explicit confirmation path. A typed-command box sits beside it for
+accessibility/testing. Platform permissions: allow microphone access
+when prompted; on macOS also grant **Accessibility** (System
+Settings → Privacy & Security → Accessibility → GalileoX1) so the
+agent can see and drive windows.
+
 First-launch warnings (expected for unsigned builds): Windows
 SmartScreen → **More info → Run anyway**; macOS Gatekeeper →
 right-click the file → **Open** → **Open**.

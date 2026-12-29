@@ -53,9 +53,25 @@ jobs:
         with:
           name: GalileoX1-windows-x64
           path: cpp/build/Release/GalileoX1.exe
-      - name: Build macOS app
+      - name: Fetch macOS ONNX Runtime library (for embedding)
         if: matrix.os == 'macos-latest'
-        run: make -C cpp CXX=clang++ build/GalileoX1
+        run: |
+          python3 - <<'PYEOF'
+          import json, urllib.request, zipfile
+          with urllib.request.urlopen("https://pypi.org/pypi/onnxruntime/json", timeout=60) as r:
+              data = json.load(r)
+          ver = data["info"]["version"]
+          wheel = next(f for f in data["releases"][ver]
+                       if "macosx" in f["filename"] and f["filename"].endswith(".whl"))
+          urllib.request.urlretrieve(wheel["url"], "/tmp/ort_macos.whl")
+          z = zipfile.ZipFile("/tmp/ort_macos.whl")
+          name = next(n for n in z.namelist() if n.endswith("libonnxruntime.dylib"))
+          open("/tmp/libonnxruntime.dylib", "wb").write(z.read(name))
+          print("fetched", name)
+          PYEOF
+      - name: Build macOS app (single file, embedded ONNX Runtime)
+        if: matrix.os == 'macos-latest'
+        run: make -C cpp CXX=clang++ ORT_DYNAMIC=1 EMBED_ORT_DLL=/tmp/libonnxruntime.dylib build/GalileoX1
       - name: Upload macOS app
         if: matrix.os == 'macos-latest'
         uses: actions/upload-artifact@v4
@@ -65,3 +81,40 @@ jobs:
       - name: Demo smoke test (C++)
         if: matrix.os == 'ubuntu-latest'
         run: make -C cpp demo CXX=g++
+
+  # The shipped Windows deliverable: one self-contained exe (UIA agent +
+  # WinHTTP brain + WASAPI capture + embedded ONNX Runtime overlay),
+  # cross-built with zig exactly like the local release build.
+  windows-exe:
+    name: Windows single-file exe (zig cross-build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ziglang (PyPI)
+        run: pip install ziglang
+      - name: Fetch Windows ONNX Runtime DLL (for embedding)
+        run: |
+          python3 - <<'PYEOF'
+          import json, urllib.request, zipfile
+          with urllib.request.urlopen("https://pypi.org/pypi/onnxruntime/json", timeout=60) as r:
+              data = json.load(r)
+          ver = data["info"]["version"]
+          wheel = next(f for f in data["releases"][ver]
+                       if "win_amd64" in f["filename"] and f["filename"].endswith(".whl"))
+          urllib.request.urlretrieve(wheel["url"], "/tmp/ort_win.whl")
+          z = zipfile.ZipFile("/tmp/ort_win.whl")
+          data = z.read("onnxruntime/capi/onnxruntime.dll")
+          open("/tmp/onnxruntime.dll", "wb").write(data)
+          print("fetched onnxruntime.dll", len(data), "bytes")
+          PYEOF
+      - name: Cross-build GalileoX1.exe (dynamic ONNX, UIA, WinHTTP)
+        run: |
+          ZIG=$(python3 -c "import ziglang,os;print(os.path.join(os.path.dirname(ziglang.__file__),'zig'))")
+          chmod +x "$ZIG"
+          "$ZIG" c++ -target x86_64-windows-gnu -O2 -std=c++17 -Wall -Wextra -DGALILEO_HAVE_ONNX_DYNAMIC -Icpp/include -Icpp/third_party/onnxruntime_include cpp/src/json.cpp cpp/src/compressor.cpp cpp/src/rule_engine.cpp cpp/src/brain_stub.cpp cpp/src/groq_brain.cpp cpp/src/audio.cpp cpp/src/learned_rules.cpp cpp/src/sha256.cpp cpp/src/model_manager.cpp cpp/src/groq_key.cpp cpp/src/audio_capture.cpp cpp/src/cohere_transcriber.cpp cpp/src/orchestrator.cpp cpp/src/windows_os.cpp cpp/apps/galileo_app.cpp -o GalileoX1.exe -Wl,--subsystem,windows -lwinhttp -lole32 -loleaut32 -lws2_32 -lshell32
+          python3 cpp/tools/embed_ort.py GalileoX1.exe /tmp/onnxruntime.dll
+      - name: Upload single-file Windows exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: GalileoX1-windows-single-file
+          path: GalileoX1.exe

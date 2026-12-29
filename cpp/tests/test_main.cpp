@@ -1,6 +1,7 @@
 // GalileoX1 C++ test suite — no framework, deterministic, no network/mic.
 // Exit code 0 iff every check passes.
 #include "galileo/app_paths.hpp"
+#include "galileo/audio_capture.hpp"
 #include "galileo/audio.hpp"
 #include "galileo/brain.hpp"
 #include "galileo/compressor.hpp"
@@ -940,6 +941,36 @@ static void testCohereTranscriberErrors() {
 
 
 
+
+static void testAudioCaptureGraceful() {
+    // No microphone in CI/sandbox: enumeration must not crash/hang, and
+    // a bounded capture attempt must fail loudly (never fake success).
+    auto devices = AudioCapture::listInputDevices();
+    (void)devices;
+    AudioCapture ac;
+    EnergyVad vad;
+    auto r = ac.captureUntilSilence(vad, 1);
+    CHECK(!r.ok && !r.error.empty(),
+          "capture: no-device/silence fails loudly with a reason");
+}
+
+static void testCohereOnnxIfAvailable() {
+#if defined(GALILEO_HAVE_ONNX) || defined(GALILEO_HAVE_ONNX_DYNAMIC)
+    const char* p = std::getenv("GALILEO_TEST_ONNX");
+    if (p && *p) {
+        CohereNanoTranscriber t(p);
+        float two[4] = {2.f, 2.f, 2.f, 2.f};
+        float one[4] = {1.f, 1.f, 1.f, 1.f};
+        std::string a = t.transcribe(two, 4, 16000);
+        std::string m1 = "onnx: mean=2 -> token id 2 -> 'submit' (got: " + a + ")";
+        CHECK(a == "submit", m1.c_str());
+        std::string b = t.transcribe(one, 4, 16000);
+        std::string m2 = "onnx: mean=1 -> token id 1 -> 'click' (got: " + b + ")";
+        CHECK(b == "click", m2.c_str());
+    }
+#endif
+}
+
 static void testEmbeddedDemo() {
     std::string out = runEmbeddedDemo();
     CHECK(out.find("local rule, no brain") != std::string::npos,
@@ -1062,6 +1093,8 @@ int main() {
     testCohereTranscriberErrors();
     testModelDiscovery();
     testEmbeddedDemo();
+    testAudioCaptureGraceful();
+    testCohereOnnxIfAvailable();
     testPrewarm();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
